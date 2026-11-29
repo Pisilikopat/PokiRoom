@@ -42,6 +42,8 @@ class CanvasController extends ChangeNotifier {
   final List<DrawingStroke> _strokes = [];
   // Geri / İleri alma yığını
   final List<DrawingStroke> _redoStack = [];
+  // Cache invalidation sayacı: _strokes her mutasyona uğradığında artar
+  int _strokesRevision = 0;
 
   // Kullanıcının şu an çizmekte olduğu aktif çizgi
   DrawingStroke? _currentStroke;
@@ -55,6 +57,10 @@ class CanvasController extends ChangeNotifier {
   int _lastTs = 0;
   int _seq = 0;
 
+  // Hız tabanlı fırça incelme durumu
+  int _lastAppendMs = 0;
+  double _smoothedPressure = 0.95;
+
   // Seçili araç, kağıt ve fırça ayarları
   DrawingTool selectedTool = DrawingTool.pen;
   CanvasPaperStyle paperStyle = CanvasPaperStyle.dots;
@@ -66,6 +72,7 @@ class CanvasController extends ChangeNotifier {
   final TransformationController transformController = TransformationController();
 
   List<DrawingStroke> get strokes => List.unmodifiable(_strokes);
+  int get strokesRevision => _strokesRevision;
   DrawingStroke? get currentStroke => _currentStroke;
   Map<String, DrawingStroke> get partnerActiveStrokes => _partnerActiveStrokes;
   PartnerCursor? get partnerCursor => _partnerCursor;
@@ -98,6 +105,7 @@ class CanvasController extends ChangeNotifier {
     _strokes.removeWhere((s) => s.id == stroke.id);
     _strokes.add(stroke);
     _strokes.sort(DrawingStroke.compareOrder);
+    _strokesRevision++;
   }
 
   /// Ekran piksel koordinatını (Screen), tuvalin dünya koordinatına (World) çevirir.
@@ -108,9 +116,36 @@ class CanvasController extends ChangeNotifier {
     return MatrixUtils.transformPoint(inv, screenPoint);
   }
 
-  void startStroke(Offset worldPoint) {
+  static Offset _clampToPaper(Offset p, double paperWidth, double paperHeight) =>
+      Offset(p.dx.clamp(0.0, paperWidth), p.dy.clamp(0.0, paperHeight));
+
+  /// Dokunma noktasının kağıt sınırları (veya kenar toleransı) içinde olup olmadığını kontrol eder.
+  static bool isNearPaper(
+    Offset worldPoint, {
+    double paperWidth = 1800.0,
+    double paperHeight = 2400.0,
+    double margin = 16.0,
+  }) {
+    return worldPoint.dx >= -margin &&
+        worldPoint.dx <= paperWidth + margin &&
+        worldPoint.dy >= -margin &&
+        worldPoint.dy <= paperHeight + margin;
+  }
+
+  void startStroke(
+    Offset worldPoint, {
+    double paperWidth = 1800.0,
+    double paperHeight = 2400.0,
+  }) {
     _redoStack.clear();
+    final clamped = _clampToPaper(worldPoint, paperWidth, paperHeight);
     final ts = _nextTimestampMs();
+    _lastAppendMs = ts;
+    _smoothedPressure =
+        (selectedTool == DrawingTool.pen || selectedTool == DrawingTool.brush)
+            ? 0.90
+            : 1.0;
+
     _currentStroke = DrawingStroke(
       id: _nextStrokeId(ts),
       authorId: myId,
@@ -120,21 +155,49 @@ class CanvasController extends ChangeNotifier {
       strokeWidth: strokeWidth,
       opacity: opacity,
       createdAtMs: ts,
-      points: [DrawingPoint(x: worldPoint.dx, y: worldPoint.dy)],
+      points: [
+        DrawingPoint(x: clamped.dx, y: clamped.dy, pressure: _smoothedPressure),
+      ],
     );
     notifyListeners();
   }
 
-  void appendPoint(Offset worldPoint) {
-    if (_currentStroke == null) return;
-    final lastPoint = _currentStroke!.points.last;
-    final dx = worldPoint.dx - lastPoint.x;
-    final dy = worldPoint.dy - lastPoint.y;
-    // Çok minik titremeleri filtrele (dünya koordinatında > 1.2 piksel)
-    if (dx * dx + dy * dy < 1.44) return;
+  DrawingPoint? appendPoint(
+    Offset worldPoint, {
+    double paperWidth = 1800.0,
+    double paperHeight = 2400.0,
+  }) {
+    final active = _currentStroke;
+    if (active == null) return null;
 
-    _currentStroke!.points.add(DrawingPoint(x: worldPoint.dx, y: worldPoint.dy));
+    final clamped = _clampToPaper(worldPoint, paperWidth, paperHeight);
+    final lastPoint = active.points.last;
+    final dx = clamped.dx - lastPoint.x;
+    final dy = clamped.dy - lastPoint.y;
+    final distSq = dx * dx + dy * dy;
+
+    // Zoom seviyesine duyarlı minimum nokta adımı (ekranda ~1.5px)
+    final scale = transformController.value.getMaxScaleOnAxis().clamp(0.15, 5.0);
+    final minWorldDist = (1.5 / scale).clamp(0.45, 3.8);
+    if (distSq < minWorldDist * minWorldDist) return null;
+
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final dtMs = math.max(1, nowMs - _lastAppendMs);
+    _lastAppendMs = nowMs;
+
+    double pressure = 1.0;
+    if (active.tool == DrawingTool.pen || active.tool == DrawingTool.brush) {
+      final screenSpeed = (math.sqrt(distSq) * scale) / dtMs; // px/ms
+      // Yavaş çizim daha dolgun (1.12), hızlı savurma zarifçe ince (0.58)
+      final targetP = (1.12 - screenSpeed * 0.28).clamp(0.58, 1.12);
+      _smoothedPressure = _smoothedPressure * 0.65 + targetP * 0.35;
+      pressure = _smoothedPressure;
+    }
+
+    final pt = DrawingPoint(x: clamped.dx, y: clamped.dy, pressure: pressure);
+    active.points.add(pt);
     notifyListeners();
+    return pt;
   }
 
   DrawingStroke? endStroke() {
@@ -163,6 +226,7 @@ class CanvasController extends ChangeNotifier {
       if (_strokeHitsPoint(stroke, worldPoint, hitDistance)) {
         final deleted = _strokes.removeAt(i);
         _redoStack.add(deleted);
+        _strokesRevision++;
         notifyListeners();
         return deleted;
       }
@@ -215,8 +279,12 @@ class CanvasController extends ChangeNotifier {
   void removeStrokeById(String strokeId) {
     final beforeLen = _strokes.length;
     _strokes.removeWhere((s) => s.id == strokeId);
+    final beforePartner = _partnerActiveStrokes.length;
     _partnerActiveStrokes.removeWhere((_, s) => s.id == strokeId);
     if (_strokes.length != beforeLen) {
+      _strokesRevision++;
+      notifyListeners();
+    } else if (_partnerActiveStrokes.length != beforePartner) {
       notifyListeners();
     }
   }
@@ -227,6 +295,7 @@ class CanvasController extends ChangeNotifier {
     if (lastIndex == -1) return null;
     final removed = _strokes.removeAt(lastIndex);
     _redoStack.add(removed);
+    _strokesRevision++;
     notifyListeners();
     return removed;
   }
@@ -247,6 +316,7 @@ class CanvasController extends ChangeNotifier {
     _strokes.clear();
     _currentStroke = null;
     _partnerActiveStrokes.clear();
+    _strokesRevision++;
     notifyListeners();
   }
 
@@ -287,7 +357,10 @@ class CanvasController extends ChangeNotifier {
     }
     final prevLen = _strokes.length;
     _strokes.removeWhere((s) => s.id == strokeId);
-    if (_strokes.length != prevLen) changed = true;
+    if (_strokes.length != prevLen) {
+      _strokesRevision++;
+      changed = true;
+    }
 
     if (changed) notifyListeners();
   }
@@ -312,6 +385,7 @@ class CanvasController extends ChangeNotifier {
     _redoStack.clear();
     _strokes.clear();
     _partnerActiveStrokes.clear();
+    _strokesRevision++;
     notifyListeners();
   }
 
@@ -322,6 +396,7 @@ class CanvasController extends ChangeNotifier {
     CanvasPaperStyle? remotePaperStyle,
   }) {
     var changed = false;
+    var strokesMutated = false;
 
     if (remotePaperStyle != null && remotePaperStyle != paperStyle) {
       paperStyle = remotePaperStyle;
@@ -332,7 +407,10 @@ class CanvasController extends ChangeNotifier {
       final before = _strokes.length;
       _strokes.removeWhere((s) => deletedIds.contains(s.id));
       _partnerActiveStrokes.removeWhere((_, s) => deletedIds.contains(s.id));
-      if (_strokes.length != before) changed = true;
+      if (_strokes.length != before) {
+        changed = true;
+        strokesMutated = true;
+      }
     }
 
     final existingById = {for (final s in _strokes) s.id: s};
@@ -343,11 +421,15 @@ class CanvasController extends ChangeNotifier {
         _strokes.removeWhere((s) => s.id == incoming.id);
         _strokes.add(incoming);
         changed = true;
+        strokesMutated = true;
       }
     }
 
-    if (changed) {
+    if (strokesMutated) {
       _strokes.sort(DrawingStroke.compareOrder);
+      _strokesRevision++;
+    }
+    if (changed) {
       notifyListeners();
     }
   }
@@ -372,7 +454,7 @@ class CanvasController extends ChangeNotifier {
     }
   }
 
-  /// Boya Kovası (Bucket Tool) — Kapalı alanı BFS flood-fill ile doldurur
+  /// Boya Kovası (Bucket Tool) — Z-order + silgi farkındalıklı 600x800 hızlı BFS dolgu
   DrawingStroke? fillAt({
     required Offset worldPoint,
     required double paperWidth,
@@ -385,17 +467,16 @@ class CanvasController extends ChangeNotifier {
       return null;
     }
 
-    // Rasterizasyon grid çözünürlüğü (225 x 300)
-    const int gridW = 225;
-    const int gridH = 300;
+    const int gridW = 600;
+    const int gridH = 800;
     final double scaleX = gridW / paperWidth;
     final double scaleY = gridH / paperHeight;
+    final double avgScale = (scaleX + scaleY) * 0.5;
 
     final grid = Uint8List(gridW * gridH);
 
-    // Mevcut çizgileri (stroke) ızgaraya işle (Bresenham)
+    // Mevcut çizgileri Z-order sırasıyla ızgaraya işle (silgi barrier'ı temizler)
     for (final stroke in _strokes) {
-      if (stroke.isEraser) continue;
       if (stroke.tool == DrawingTool.bucket) {
         for (int i = 0; i < stroke.points.length - 1; i += 2) {
           final p1 = stroke.points[i];
@@ -414,7 +495,29 @@ class CanvasController extends ChangeNotifier {
         continue;
       }
 
-      final halfW = (stroke.strokeWidth * (scaleX + scaleY) * 0.25).clamp(1.0, 8.0);
+      final int value = stroke.isEraser ? 0 : 1;
+      final double effectiveStrokeWidth = stroke.isEraser
+          ? stroke.strokeWidth * 2.2
+          : (stroke.tool == DrawingTool.highlighter
+              ? stroke.strokeWidth * 1.9
+              : stroke.strokeWidth);
+      final int radius =
+          (effectiveStrokeWidth * 0.5 * avgScale).round().clamp(1, 24);
+
+      if (stroke.points.length == 1) {
+        final p = stroke.points[0];
+        _paintGridDisk(
+          grid,
+          gridW,
+          gridH,
+          (p.x * scaleX).round(),
+          (p.y * scaleY).round(),
+          radius,
+          value,
+        );
+        continue;
+      }
+
       for (int i = 0; i < stroke.points.length - 1; i++) {
         final p1 = stroke.points[i];
         final p2 = stroke.points[i + 1];
@@ -426,7 +529,8 @@ class CanvasController extends ChangeNotifier {
           (p1.y * scaleY).round(),
           (p2.x * scaleX).round(),
           (p2.y * scaleY).round(),
-          halfW.round(),
+          radius,
+          value,
         );
       }
     }
@@ -438,36 +542,47 @@ class CanvasController extends ChangeNotifier {
       return null;
     }
 
-    // 4 Yönlü BFS Flood-Fill
-    final queueX = <int>[startX];
-    final queueY = <int>[startY];
-    grid[startY * gridW + startX] = 2; // 2 = dolduruldu
-
+    // Sabit bellekli Int32List ile 4 Yönlü Hızlı BFS Flood-Fill
+    final queue = Int32List(gridW * gridH);
     int head = 0;
-    while (head < queueX.length) {
-      final cx = queueX[head];
-      final cy = queueY[head];
-      head++;
+    int tail = 0;
 
-      if (cx > 0 && grid[cy * gridW + cx - 1] == 0) {
-        grid[cy * gridW + cx - 1] = 2;
-        queueX.add(cx - 1);
-        queueY.add(cy);
+    final startIdx = startY * gridW + startX;
+    grid[startIdx] = 2;
+    queue[tail++] = startIdx;
+
+    while (head < tail) {
+      final idx = queue[head++];
+      final cx = idx % gridW;
+      final cy = idx ~/ gridW;
+
+      if (cx > 0) {
+        final left = idx - 1;
+        if (grid[left] == 0) {
+          grid[left] = 2;
+          queue[tail++] = left;
+        }
       }
-      if (cx < gridW - 1 && grid[cy * gridW + cx + 1] == 0) {
-        grid[cy * gridW + cx + 1] = 2;
-        queueX.add(cx + 1);
-        queueY.add(cy);
+      if (cx < gridW - 1) {
+        final right = idx + 1;
+        if (grid[right] == 0) {
+          grid[right] = 2;
+          queue[tail++] = right;
+        }
       }
-      if (cy > 0 && grid[(cy - 1) * gridW + cx] == 0) {
-        grid[(cy - 1) * gridW + cx] = 2;
-        queueX.add(cx);
-        queueY.add(cy - 1);
+      if (cy > 0) {
+        final up = idx - gridW;
+        if (grid[up] == 0) {
+          grid[up] = 2;
+          queue[tail++] = up;
+        }
       }
-      if (cy < gridH - 1 && grid[(cy + 1) * gridW + cx] == 0) {
-        grid[(cy + 1) * gridW + cx] = 2;
-        queueX.add(cx);
-        queueY.add(cy + 1);
+      if (cy < gridH - 1) {
+        final down = idx + gridW;
+        if (grid[down] == 0) {
+          grid[down] = 2;
+          queue[tail++] = down;
+        }
       }
     }
 
@@ -521,6 +636,30 @@ class CanvasController extends ChangeNotifier {
     return fillStroke;
   }
 
+  void _paintGridDisk(
+    Uint8List grid,
+    int w,
+    int h,
+    int cx,
+    int cy,
+    int radius,
+    int value,
+  ) {
+    final r2 = radius * radius;
+    for (int ry = -radius; ry <= radius; ry++) {
+      final ny = cy + ry;
+      if (ny < 0 || ny >= h) continue;
+      final rowOff = ny * w;
+      for (int rx = -radius; rx <= radius; rx++) {
+        final nx = cx + rx;
+        if (nx < 0 || nx >= w) continue;
+        if (rx * rx + ry * ry <= r2) {
+          grid[rowOff + nx] = value;
+        }
+      }
+    }
+  }
+
   void _rasterizeLine(
     Uint8List grid,
     int w,
@@ -530,6 +669,7 @@ class CanvasController extends ChangeNotifier {
     int x1,
     int y1,
     int radius,
+    int value,
   ) {
     int dx = (x1 - x0).abs();
     int dy = (y1 - y0).abs();
@@ -541,20 +681,9 @@ class CanvasController extends ChangeNotifier {
     int gy0 = y0;
 
     while (true) {
-      for (int ry = -radius; ry <= radius; ry++) {
-        final ny = gy0 + ry;
-        if (ny < 0 || ny >= h) continue;
-        for (int rx = -radius; rx <= radius; rx++) {
-          final nx = gx0 + rx;
-          if (nx < 0 || nx >= w) continue;
-          if (rx * rx + ry * ry <= radius * radius) {
-            grid[ny * w + nx] = 1;
-          }
-        }
-      }
-
+      _paintGridDisk(grid, w, h, gx0, gy0, radius, value);
       if (gx0 == x1 && gy0 == y1) break;
-      int e2 = 2 * err;
+      final int e2 = 2 * err;
       if (e2 > -dy) {
         err -= dy;
         gx0 += sx;

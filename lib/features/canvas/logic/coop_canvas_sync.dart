@@ -523,10 +523,12 @@ class CoopCanvasSync extends ChangeNotifier {
     _broadcast('stroke_start', {'stroke': stroke.toMap(compact: true)});
   }
 
-  void throttlePoint(String? strokeId, Offset point) {
+  void throttlePoint(String? strokeId, Offset point, {double pressure = 1.0}) {
     if (strokeId == null || _disposed) return;
     _pendingChunkStrokeId = strokeId;
-    _pendingChunkPoints.add(DrawingPoint(x: point.dx, y: point.dy));
+    _pendingChunkPoints.add(
+      DrawingPoint(x: point.dx, y: point.dy, pressure: pressure),
+    );
 
     if (_chunkTimer == null || !_chunkTimer!.isActive) {
       _chunkTimer = Timer(_chunkInterval, _flushChunk);

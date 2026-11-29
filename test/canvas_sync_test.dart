@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:poki_room/features/canvas/logic/canvas_controller.dart';
 import 'package:poki_room/features/canvas/models/drawing_stroke.dart';
+import 'package:poki_room/features/canvas/widgets/collapsible_toolbar.dart';
+import 'package:poki_room/features/canvas/widgets/poki_canvas_painter.dart';
 
 void main() {
   group('DrawingStroke & DrawingPoint', () {
@@ -30,6 +32,28 @@ void main() {
       expect(decoded.points.length, 2);
       expect(decoded.points.first.x, 10.1);
       expect(decoded.points.first.y, 20.3);
+
+      // Değişken basınç içeren çizgiler {'pts': [...], 'p': [...]} paketine sıkışmalı
+      final variableStroke = DrawingStroke(
+        id: 'u1_101_2',
+        authorId: 'u1',
+        authorNickname: 'Arda',
+        tool: DrawingTool.brush,
+        color: const Color(0xFF95B8D1),
+        strokeWidth: 8.0,
+        opacity: 1.0,
+        createdAtMs: 1001,
+        points: const [
+          DrawingPoint(x: 10.0, y: 20.0, pressure: 0.65),
+          DrawingPoint(x: 30.0, y: 40.0, pressure: 1.08),
+        ],
+      );
+      final packedMap = variableStroke.toMap(compact: true);
+      expect(packedMap['points'], isA<Map>());
+      final packedDecoded = DrawingStroke.fromMap(packedMap);
+      expect(packedDecoded.points.length, 2);
+      expect(packedDecoded.points[0].pressure, 0.65);
+      expect(packedDecoded.points[1].pressure, 1.08);
 
       // Eski map formatını da sorunsuz çözebilmeli
       final legacyDecoded = DrawingStroke.fromMap({
@@ -84,7 +108,7 @@ void main() {
     });
   });
 
-  group('CanvasController Step 1 sync behavior', () {
+  group('CanvasController Step 1 & 2 behavior', () {
     test('cancelCurrentStroke returns active stroke without adding to strokes', () {
       final controller = CanvasController(
         myId: 'u1',
@@ -156,7 +180,7 @@ void main() {
       ]);
     });
 
-    test('undo and redo maintain deterministic stroke ordering', () {
+    test('undo and redo maintain deterministic stroke ordering and bump strokesRevision', () {
       final controller = CanvasController(
         myId: 'u1',
         myNickname: 'Arda',
@@ -164,8 +188,10 @@ void main() {
       );
       addTearDown(controller.dispose);
 
+      final rev0 = controller.strokesRevision;
       controller.startStroke(const Offset(10, 10));
       final s1 = controller.endStroke()!;
+      expect(controller.strokesRevision, greaterThan(rev0));
 
       final sPartner = DrawingStroke(
         id: 'u2_mid',
@@ -213,6 +239,199 @@ void main() {
 
       controller.onPartnerStrokeCancel('u2_ghost');
       expect(controller.partnerActiveStrokes, isEmpty);
+    });
+
+    test('isNearPaper rejects off-paper touches and fillAt respects eraser openings', () {
+      expect(CanvasController.isNearPaper(const Offset(100, 100)), isTrue);
+      expect(CanvasController.isNearPaper(const Offset(-100, 100)), isFalse);
+      expect(CanvasController.isNearPaper(const Offset(2000, 500)), isFalse);
+
+      final controller = CanvasController(
+        myId: 'u1',
+        myNickname: 'Arda',
+      );
+      addTearDown(controller.dispose);
+
+      // Kapalı bir dikdörtgen çiz (100,100) -> (400,400)
+      controller.selectedTool = DrawingTool.pen;
+      controller.strokeWidth = 10.0;
+      controller.startStroke(const Offset(100, 100));
+      controller.appendPoint(const Offset(400, 100));
+      controller.appendPoint(const Offset(400, 400));
+      controller.appendPoint(const Offset(100, 400));
+      controller.appendPoint(const Offset(100, 100));
+      controller.endStroke();
+
+      // Kapalı kutu içinde kova dolmalı ve dışarı taşmamalı (sol üst köşe boş kalmalı)
+      controller.selectedTool = DrawingTool.bucket;
+      final insideFill = controller.fillAt(
+        worldPoint: const Offset(250, 250),
+        paperWidth: 600,
+        paperHeight: 800,
+      );
+      expect(insideFill, isNotNull);
+      // En üst satır (y=0) kapalı kutunun dışında olduğu için dolgu içinde yer almamalı
+      expect(insideFill!.points.any((p) => p.y < 10.0), isFalse);
+
+      // Dolguyu geri al, sonra duvarı Alan Silgisiyle aç
+      controller.undo();
+      controller.selectedTool = DrawingTool.eraser;
+      controller.strokeWidth = 20.0;
+      controller.startStroke(const Offset(250, 80));
+      controller.appendPoint(const Offset(250, 130));
+      controller.endStroke();
+
+      // Şimdi kova o delikten dışarı taşabilmeli (y < 10.0 noktalarına ulaşmalı)
+      controller.selectedTool = DrawingTool.bucket;
+      final spilledFill = controller.fillAt(
+        worldPoint: const Offset(250, 250),
+        paperWidth: 600,
+        paperHeight: 800,
+      );
+      expect(spilledFill, isNotNull);
+      expect(spilledFill!.points.any((p) => p.y < 10.0), isTrue);
+    });
+  });
+
+  group('PokiCanvasPainter & PNG Export Step 2 smoke test', () {
+    testWidgets('paints all paper styles and tools cleanly via CanvasRenderCache', (tester) async {
+      final controller = CanvasController(myId: 'u1', myNickname: 'Arda');
+      final cache = CanvasRenderCache();
+      addTearDown(() {
+        cache.dispose();
+        controller.dispose();
+      });
+
+      for (final tool in [
+        DrawingTool.pen,
+        DrawingTool.brush,
+        DrawingTool.highlighter,
+        DrawingTool.pawStamp,
+        DrawingTool.heartStamp,
+        DrawingTool.eraser,
+      ]) {
+        controller.setTool(tool);
+        controller.startStroke(const Offset(100, 100));
+        controller.appendPoint(const Offset(220, 180));
+        controller.appendPoint(const Offset(340, 260));
+        controller.endStroke();
+      }
+      controller.onPartnerCursor(
+        const Offset(300, 300),
+        'Yuna',
+        const Color(0xFFE88A9A),
+      );
+
+      for (final style in CanvasPaperStyle.values) {
+        controller.setPaperStyle(style);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: CustomPaint(
+                painter: PokiCanvasPainter(
+                  controller: controller,
+                  cache: cache,
+                  paperWidth: 600,
+                  paperHeight: 800,
+                ),
+                size: const Size(400, 600),
+              ),
+            ),
+          ),
+        );
+        expect(tester.takeException(), isNull);
+      }
+
+      // 2.5 sn hareketsizlik sonrasında partner imleci otomatik gizlenmeli
+      await tester.pump(const Duration(seconds: 3));
+      expect(controller.partnerCursor, isNull);
+    });
+
+    test('renderToPngBytes outputs valid PNG bytes', () async {
+      final controller = CanvasController(myId: 'u1', myNickname: 'Arda');
+      addTearDown(controller.dispose);
+
+      controller.setTool(DrawingTool.brush);
+      controller.startStroke(const Offset(40, 40));
+      controller.appendPoint(const Offset(120, 140));
+      controller.endStroke();
+
+      final pngBytes = await PokiCanvasPainter.renderToPngBytes(
+        strokes: controller.strokes,
+        paperStyle: CanvasPaperStyle.night,
+        paperWidth: 200,
+        paperHeight: 200,
+        scale: 0.5,
+      );
+
+      expect(pngBytes, isNotNull);
+      expect(pngBytes!.length, greaterThan(20));
+      // PNG magic header: 0x89 0x50 0x4E 0x47
+      expect(pngBytes.sublist(0, 4), [0x89, 0x50, 0x4E, 0x47]);
+    });
+  });
+
+  group('CollapsibleToolbar Step 3 UI test', () {
+    testWidgets('renders collapsed quick dock and expanded drawer with zero overflow on narrow screens', (tester) async {
+      DrawingTool selectedTool = DrawingTool.pen;
+      Color selectedColor = CollapsibleToolbar.palette.first;
+      double strokeWidth = 4.0;
+      double opacity = 1.0;
+      CanvasPaperStyle paperStyle = CanvasPaperStyle.dots;
+      bool expanded = false;
+
+      Widget buildHarness(StateSetter setState) {
+        return MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: 340,
+                height: 640,
+                child: Align(
+                  alignment: Alignment.bottomCenter,
+                  child: CollapsibleToolbar(
+                    isExpanded: expanded,
+                    selectedTool: selectedTool,
+                    selectedColor: selectedColor,
+                    strokeWidth: strokeWidth,
+                    opacity: opacity,
+                    paperStyle: paperStyle,
+                    onToggleExpanded: (v) => setState(() => expanded = v),
+                    onToolSelected: (t) => setState(() => selectedTool = t),
+                    onColorSelected: (c) => setState(() => selectedColor = c),
+                    onWidthChanged: (w) => setState(() => strokeWidth = w),
+                    onOpacityChanged: (o) => setState(() => opacity = o),
+                    onPaperStyleChanged: (p) => setState(() => paperStyle = p),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+
+      await tester.pumpWidget(StatefulBuilder(builder: (_, setState) => buildHarness(setState)));
+      expect(tester.takeException(), isNull);
+
+      // Tek dokunuşla Silgi'ye geç (quick dock)
+      await tester.tap(find.byTooltip('Alan Sil'));
+      await tester.pumpAndSettle();
+      expect(selectedTool, DrawingTool.eraser);
+
+      // Tek dokunuşla Kalem'e geri dön
+      await tester.tap(find.byTooltip('Kalem'));
+      await tester.pumpAndSettle();
+      expect(selectedTool, DrawingTool.pen);
+
+      // Çekmeceyi aç ve Gece kağıt stiline tıkla
+      await tester.tap(find.text('4px'));
+      await tester.pumpAndSettle();
+      expect(expanded, isTrue);
+
+      await tester.tap(find.textContaining('Gece'));
+      await tester.pumpAndSettle();
+      expect(paperStyle, CanvasPaperStyle.night);
+      expect(tester.takeException(), isNull);
     });
   });
 }

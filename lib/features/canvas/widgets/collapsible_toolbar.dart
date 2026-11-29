@@ -1,10 +1,11 @@
 // lib/features/canvas/widgets/collapsible_toolbar.dart
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../../core/theme/poki_theme.dart';
 import '../models/drawing_stroke.dart';
 
-class CollapsibleToolbar extends StatelessWidget {
+class CollapsibleToolbar extends StatefulWidget {
   const CollapsibleToolbar({
     super.key,
     required this.isExpanded,
@@ -12,11 +13,13 @@ class CollapsibleToolbar extends StatelessWidget {
     required this.selectedColor,
     required this.strokeWidth,
     required this.opacity,
+    required this.paperStyle,
     required this.onToggleExpanded,
     required this.onToolSelected,
     required this.onColorSelected,
     required this.onWidthChanged,
     required this.onOpacityChanged,
+    required this.onPaperStyleChanged,
   });
 
   final bool isExpanded;
@@ -24,112 +27,316 @@ class CollapsibleToolbar extends StatelessWidget {
   final Color selectedColor;
   final double strokeWidth;
   final double opacity;
+  final CanvasPaperStyle paperStyle;
   final ValueChanged<bool> onToggleExpanded;
   final ValueChanged<DrawingTool> onToolSelected;
   final ValueChanged<Color> onColorSelected;
   final ValueChanged<double> onWidthChanged;
   final ValueChanged<double> onOpacityChanged;
+  final ValueChanged<CanvasPaperStyle> onPaperStyleChanged;
 
   static const List<Color> palette = [
+    Color(0xFF2D2725), // Kömür Kakao
+    Color(0xFF8B5E3C), // Sütlü Kakao
+    Color(0xFFFFFDF9), // Krem Beyaz
     Color(0xFFE88A9A), // Poki Pembesi
+    Color(0xFFFF4D8D), // Şeker Pembe
+    Color(0xFFE05263), // Kiraz Kırmızısı
     Color(0xFFF8A978), // Sıcak Şeftali
     Color(0xFFF6D186), // Krem Limon
+    Color(0xFFFFD166), // Altın Sarı
     Color(0xFFA8D5BA), // Nane Yeşili
+    Color(0xFF56B881), // Orman Nanesi
+    Color(0xFF5CE1E6), // Neon Turkuaz
     Color(0xFF95B8D1), // Bebek Mavisi
+    Color(0xFF5B8DEF), // Gökyüzü Mavisi
     Color(0xFFB8A9C9), // Pastel Lavanta
-    Color(0xFF8B5E3C), // Sütlü Kakao
-    Color(0xFF383331), // Sıcak Kömür
+    Color(0xFF8E6C88), // Erik Moru
   ];
 
   @override
-  Widget build(BuildContext context) {
-    return AnimatedSize(
-      duration: const Duration(milliseconds: 240),
-      curve: Curves.easeOutCubic,
-      child: isExpanded ? _buildExpanded(context) : _buildCollapsed(context),
-    );
+  State<CollapsibleToolbar> createState() => _CollapsibleToolbarState();
+}
+
+class _CollapsibleToolbarState extends State<CollapsibleToolbar> {
+  DrawingTool _lastDrawTool = DrawingTool.pen;
+  DrawingTool _lastEraserTool = DrawingTool.eraser;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncRememberedTools(widget.selectedTool);
   }
 
-  /// Katlanmış, minik floating hap (Mobil ekranı ferah tutar)
-  Widget _buildCollapsed(BuildContext context) {
-    final subtextColor = PokiColors.textOf(context).withOpacity(0.6);
-    final isNonColored = selectedTool.isAnyEraser || selectedTool.isHand;
+  @override
+  void didUpdateWidget(covariant CollapsibleToolbar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.selectedTool != widget.selectedTool) {
+      _syncRememberedTools(widget.selectedTool);
+    }
+  }
 
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: () => onToggleExpanded(true),
-        borderRadius: BorderRadius.circular(28),
-        child: Ink(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-          decoration: BoxDecoration(
-            color: PokiColors.surfaceOf(context).withOpacity(0.96),
-            borderRadius: BorderRadius.circular(28),
-            border: Border.all(
-              color: PokiColors.textOf(context).withOpacity(0.12),
-              width: 1.5,
+  void _syncRememberedTools(DrawingTool tool) {
+    if (tool.isAnyEraser) {
+      _lastEraserTool = tool;
+    } else if (!tool.isHand) {
+      _lastDrawTool = tool;
+    }
+  }
+
+  String _shortLabel(DrawingTool tool) {
+    switch (tool) {
+      case DrawingTool.pen:
+        return 'Kalem';
+      case DrawingTool.brush:
+        return 'Fırça';
+      case DrawingTool.highlighter:
+        return 'Fosforlu';
+      case DrawingTool.bucket:
+        return 'Kova';
+      case DrawingTool.pawStamp:
+        return 'Pati';
+      case DrawingTool.heartStamp:
+        return 'Kalp';
+      case DrawingTool.eraser:
+        return 'Alan Sil';
+      case DrawingTool.strokeEraser:
+        return 'Çizgi Sil';
+      case DrawingTool.hand:
+        return 'Kaydır';
+    }
+  }
+
+  String _paperEmoji(CanvasPaperStyle style) {
+    switch (style) {
+      case CanvasPaperStyle.dots:
+        return '⠁';
+      case CanvasPaperStyle.grid:
+        return '▦';
+      case CanvasPaperStyle.plain:
+        return '▭';
+      case CanvasPaperStyle.night:
+        return '🌙';
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 460),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            AnimatedSize(
+              duration: const Duration(milliseconds: 220),
+              curve: Curves.easeOutCubic,
+              child: widget.isExpanded
+                  ? Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: _buildExpandedDrawer(context),
+                    )
+                  : const SizedBox.shrink(),
             ),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withOpacity(0.08),
-                blurRadius: 16,
-                offset: const Offset(0, 4),
-              ),
-            ],
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                selectedTool.icon,
-                size: 20,
-                color: isNonColored ? subtextColor : selectedColor,
-              ),
-              const SizedBox(width: 8),
-              if (!isNonColored) ...[
-                Container(
-                  width: 14,
-                  height: 14,
-                  decoration: BoxDecoration(
-                    color: selectedColor,
-                    shape: BoxShape.circle,
-                    border: Border.all(color: Colors.white, width: 1.5),
-                  ),
-                ),
-                const SizedBox(width: 6),
-              ],
-              Icon(
-                Icons.tune_rounded,
-                size: 16,
-                color: subtextColor,
-              ),
-            ],
-          ),
+            _buildQuickDock(context),
+          ],
         ),
       ),
     );
   }
 
-  /// Açık, tüm fırça ve renk araçlarını gösteren tatlı panel
-  Widget _buildExpanded(BuildContext context) {
-    final subtextColor = PokiColors.textOf(context).withOpacity(0.6);
-    final showPalette = !selectedTool.isAnyEraser && !selectedTool.isHand;
+  /// Altta her zaman tek dokunuşla erişilebilen hafif ve zarif hızlı dock.
+  Widget _buildQuickDock(BuildContext context) {
+    final surface = PokiColors.surfaceOf(context);
+    final text = PokiColors.textOf(context);
+    final accent = PokiColors.primaryButtonOf(context);
+
+    final isDrawingActive =
+        !widget.selectedTool.isAnyEraser && !widget.selectedTool.isHand;
+    final isEraserActive = widget.selectedTool.isAnyEraser;
+    final isHandActive = widget.selectedTool.isHand;
 
     return Container(
-      constraints: const BoxConstraints(maxWidth: 440),
-      margin: const EdgeInsets.symmetric(horizontal: 12),
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      height: 54,
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
       decoration: BoxDecoration(
-        color: PokiColors.surfaceOf(context).withOpacity(0.98),
-        borderRadius: BorderRadius.circular(24),
+        color: surface.withValues(alpha: 0.96),
+        borderRadius: BorderRadius.circular(28),
         border: Border.all(
-          color: PokiColors.textOf(context).withOpacity(0.12),
+          color: text.withValues(alpha: 0.12),
           width: 1.5,
         ),
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withOpacity(0.12),
-            blurRadius: 20,
+            color: Colors.black.withValues(alpha: 0.10),
+            blurRadius: 18,
+            offset: const Offset(0, 6),
+          ),
+        ],
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          // 1. Çizim Aracı Hızlı Geçişi
+          _QuickDockButton(
+            tooltip: _shortLabel(_lastDrawTool),
+            active: isDrawingActive,
+            accentColor: isDrawingActive ? widget.selectedColor : accent,
+            onTap: () {
+              HapticFeedback.selectionClick();
+              if (!isDrawingActive) {
+                widget.onToolSelected(_lastDrawTool);
+              } else {
+                widget.onToggleExpanded(!widget.isExpanded);
+              }
+            },
+            child: Icon(
+              _lastDrawTool.icon,
+              size: 20,
+              color: isDrawingActive
+                  ? widget.selectedColor
+                  : text.withValues(alpha: 0.72),
+            ),
+          ),
+          const SizedBox(width: 4),
+
+          // 2. Silgi Hızlı Geçişi
+          _QuickDockButton(
+            tooltip: _shortLabel(_lastEraserTool),
+            active: isEraserActive,
+            accentColor: accent,
+            onTap: () {
+              HapticFeedback.selectionClick();
+              if (!isEraserActive) {
+                widget.onToolSelected(_lastEraserTool);
+              } else {
+                widget.onToggleExpanded(!widget.isExpanded);
+              }
+            },
+            child: Icon(
+              _lastEraserTool.icon,
+              size: 20,
+              color: isEraserActive ? accent : text.withValues(alpha: 0.72),
+            ),
+          ),
+          const SizedBox(width: 4),
+
+          // 3. El / Kaydır Hızlı Geçişi
+          _QuickDockButton(
+            tooltip: 'Kaydır (H)',
+            active: isHandActive,
+            accentColor: accent,
+            onTap: () {
+              HapticFeedback.selectionClick();
+              if (!isHandActive) {
+                widget.onToolSelected(DrawingTool.hand);
+              } else {
+                widget.onToolSelected(_lastDrawTool);
+              }
+            },
+            child: Icon(
+              Icons.pan_tool_rounded,
+              size: 19,
+              color: isHandActive ? accent : text.withValues(alpha: 0.72),
+            ),
+          ),
+
+          Container(
+            width: 1,
+            height: 24,
+            margin: const EdgeInsets.symmetric(horizontal: 6),
+            color: text.withValues(alpha: 0.12),
+          ),
+
+          // 4. Renk + Boyut + Opaklık Önizleme Topu (Paneli Açar/Kapatır)
+          InkWell(
+            onTap: () {
+              HapticFeedback.selectionClick();
+              widget.onToggleExpanded(!widget.isExpanded);
+            },
+            borderRadius: BorderRadius.circular(20),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 26,
+                    height: 26,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: text.withValues(alpha: 0.06),
+                      shape: BoxShape.circle,
+                      border: Border.all(
+                        color: text.withValues(alpha: 0.14),
+                        width: 1,
+                      ),
+                    ),
+                    child: Container(
+                      width: (widget.strokeWidth * 0.65).clamp(5.0, 20.0),
+                      height: (widget.strokeWidth * 0.65).clamp(5.0, 20.0),
+                      decoration: BoxDecoration(
+                        color: widget.selectedColor.withValues(alpha: widget.opacity),
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: Colors.black.withValues(alpha: 0.15),
+                          width: 0.8,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    '${widget.strokeWidth.round()}px',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      color: text.withValues(alpha: 0.78),
+                    ),
+                  ),
+                  const SizedBox(width: 2),
+                  Icon(
+                    widget.isExpanded
+                        ? Icons.keyboard_arrow_down_rounded
+                        : Icons.keyboard_arrow_up_rounded,
+                    size: 20,
+                    color: accent,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Tüm fırçalar, 16 renk paleti, kağıt stili, boyut ve saydamlık çekmecesi.
+  Widget _buildExpandedDrawer(BuildContext context) {
+    final surface = PokiColors.surfaceOf(context);
+    final text = PokiColors.textOf(context);
+    final subtext = text.withValues(alpha: 0.65);
+    final accent = PokiColors.primaryButtonOf(context);
+
+    final showPalette =
+        !widget.selectedTool.isAnyEraser && !widget.selectedTool.isHand;
+    final showSliders = !widget.selectedTool.isHand;
+    final showOpacity = showPalette && !widget.selectedTool.isBucket;
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+      decoration: BoxDecoration(
+        color: surface.withValues(alpha: 0.98),
+        borderRadius: BorderRadius.circular(24),
+        border: Border.all(
+          color: text.withValues(alpha: 0.12),
+          width: 1.5,
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.14),
+            blurRadius: 22,
             offset: const Offset(0, 6),
           ),
         ],
@@ -138,102 +345,106 @@ class CollapsibleToolbar extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // 1. Satır: Araçlar & Kapat Butonu
-          Row(
-            children: [
-              Expanded(
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  physics: const BouncingScrollPhysics(),
-                  child: Row(
-                    children: DrawingTool.values.map((tool) {
-                      final isSelected = selectedTool == tool;
-                      return Padding(
-                        padding: const EdgeInsets.only(right: 6),
-                        child: InkWell(
-                          onTap: () => onToolSelected(tool),
+          // 1. Satır: Araçlar (Temiz kısa Türkçe etiketler)
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            physics: const BouncingScrollPhysics(),
+            child: Row(
+              children: DrawingTool.values.map((tool) {
+                final isSelected = widget.selectedTool == tool;
+                return Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: Tooltip(
+                    message: tool.label,
+                    child: InkWell(
+                      onTap: () {
+                        HapticFeedback.selectionClick();
+                        widget.onToolSelected(tool);
+                      },
+                      borderRadius: BorderRadius.circular(14),
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 140),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
+                        decoration: BoxDecoration(
+                          color: isSelected
+                              ? accent.withValues(alpha: 0.18)
+                              : text.withValues(alpha: 0.04),
                           borderRadius: BorderRadius.circular(14),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                            decoration: BoxDecoration(
-                              color: isSelected
-                                  ? PokiColors.primaryButton.withOpacity(0.18)
-                                  : Colors.transparent,
-                              borderRadius: BorderRadius.circular(14),
-                              border: Border.all(
-                                color: isSelected
-                                    ? PokiColors.primaryButton
-                                    : Colors.transparent,
-                                width: 1.5,
-                              ),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(
-                                  tool.icon,
-                                  size: 18,
-                                  color: isSelected
-                                      ? PokiColors.primaryButton
-                                      : subtextColor,
-                                ),
-                                const SizedBox(width: 4),
-                                Text(
-                                  tool.label,
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
-                                    color: isSelected
-                                        ? PokiColors.primaryButton
-                                        : subtextColor,
-                                  ),
-                                ),
-                              ],
-                            ),
+                          border: Border.all(
+                            color: isSelected
+                                ? accent
+                                : Colors.transparent,
+                            width: 1.4,
                           ),
                         ),
-                      );
-                    }).toList(),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              tool.icon,
+                              size: 16,
+                              color: isSelected ? accent : subtext,
+                            ),
+                            const SizedBox(width: 5),
+                            Text(
+                              _shortLabel(tool),
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: isSelected
+                                    ? FontWeight.w800
+                                    : FontWeight.w600,
+                                color: isSelected ? accent : subtext,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
                   ),
-                ),
-              ),
-              IconButton(
-                visualDensity: VisualDensity.compact,
-                icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 22),
-                tooltip: 'Gizle',
-                onPressed: () => onToggleExpanded(false),
-              ),
-            ],
+                );
+              }).toList(),
+            ),
           ),
 
           if (showPalette) ...[
             const SizedBox(height: 10),
-
-            // 2. Satır: Renk Paleti
+            // 2. Satır: 16 Renkli Cozy Palet
             SingleChildScrollView(
               scrollDirection: Axis.horizontal,
               physics: const BouncingScrollPhysics(),
               child: Row(
-                children: palette.map((color) {
-                  final isSelected = selectedColor == color;
+                children: CollapsibleToolbar.palette.map((color) {
+                  final isSelected =
+                      widget.selectedColor.toARGB32() == color.toARGB32();
+                  final isVeryLight = color.computeLuminance() > 0.8;
                   return Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 4),
                     child: GestureDetector(
-                      onTap: () => onColorSelected(color),
-                      child: Container(
+                      onTap: () {
+                        HapticFeedback.selectionClick();
+                        widget.onColorSelected(color);
+                      },
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 140),
                         width: 28,
                         height: 28,
                         decoration: BoxDecoration(
                           color: color,
                           shape: BoxShape.circle,
                           border: Border.all(
-                            color: isSelected ? Colors.white : Colors.black.withOpacity(0.1),
-                            width: isSelected ? 3 : 1,
+                            color: isSelected
+                                ? (isVeryLight ? text : Colors.white)
+                                : text.withValues(alpha: 0.16),
+                            width: isSelected ? 2.5 : 1,
                           ),
                           boxShadow: isSelected
                               ? [
                                   BoxShadow(
-                                    color: color.withOpacity(0.6),
+                                    color: (isVeryLight ? text : color)
+                                        .withValues(alpha: 0.45),
                                     blurRadius: 8,
                                     spreadRadius: 1,
                                   ),
@@ -241,7 +452,11 @@ class CollapsibleToolbar extends StatelessWidget {
                               : null,
                         ),
                         child: isSelected
-                            ? const Icon(Icons.check_rounded, size: 16, color: Colors.white)
+                            ? Icon(
+                                Icons.check_rounded,
+                                size: 15,
+                                color: isVeryLight ? text : Colors.white,
+                              )
                             : null,
                       ),
                     ),
@@ -251,22 +466,26 @@ class CollapsibleToolbar extends StatelessWidget {
             ),
           ],
 
-          if (!selectedTool.isHand) ...[
-            const SizedBox(height: 10),
-
-            // 3. Satır: Fırça Kalınlığı Slider + Canlı Önizleme
+          if (showSliders) ...[
+            const SizedBox(height: 8),
+            // 3. Satır: Fırça Boyutu Slider
             Row(
               children: [
-                Container(
-                  width: 24,
+                SizedBox(
+                  width: 28,
                   height: 24,
-                  alignment: Alignment.center,
-                  child: Container(
-                    width: strokeWidth.clamp(3.0, 22.0),
-                    height: strokeWidth.clamp(3.0, 22.0),
-                    decoration: BoxDecoration(
-                      color: showPalette ? selectedColor : subtextColor,
-                      shape: BoxShape.circle,
+                  child: Center(
+                    child: Container(
+                      width: (widget.strokeWidth * 0.72).clamp(4.0, 22.0),
+                      height: (widget.strokeWidth * 0.72).clamp(4.0, 22.0),
+                      decoration: BoxDecoration(
+                        color: showPalette ? widget.selectedColor : subtext,
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: text.withValues(alpha: 0.18),
+                          width: 0.8,
+                        ),
+                      ),
                     ),
                   ),
                 ),
@@ -274,37 +493,200 @@ class CollapsibleToolbar extends StatelessWidget {
                   child: SliderTheme(
                     data: SliderTheme.of(context).copyWith(
                       trackHeight: 3,
-                      thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
-                      overlayShape: const RoundSliderOverlayShape(overlayRadius: 12),
-                      activeTrackColor: PokiColors.primaryButton,
-                      thumbColor: PokiColors.primaryButton,
+                      thumbShape:
+                          const RoundSliderThumbShape(enabledThumbRadius: 6.5),
+                      overlayShape:
+                          const RoundSliderOverlayShape(overlayRadius: 12),
+                      activeTrackColor: accent,
+                      inactiveTrackColor: text.withValues(alpha: 0.12),
+                      thumbColor: accent,
                     ),
                     child: Slider(
-                      value: strokeWidth,
+                      value: widget.strokeWidth.clamp(1.5, 32.0),
                       min: 1.5,
                       max: 32.0,
-                      onChanged: onWidthChanged,
+                      onChanged: widget.onWidthChanged,
                     ),
                   ),
                 ),
-                Text(
-                  '${strokeWidth.toInt()} px',
-                  style: TextStyle(fontSize: 11, color: subtextColor),
+                SizedBox(
+                  width: 38,
+                  child: Text(
+                    '${widget.strokeWidth.round()} px',
+                    textAlign: TextAlign.end,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: subtext,
+                    ),
+                  ),
                 ),
               ],
             ),
-          ] else ...[
-            const SizedBox(height: 6),
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 4),
-              child: Text(
-                '💡 Ekrana dokunup sürükleyerek tuvali rahatça kaydırabilirsin.',
-                style: TextStyle(fontSize: 12, color: subtextColor),
-                textAlign: TextAlign.center,
+
+            if (showOpacity)
+              // 4. Satır: Gerçek Saydamlık (Opacity) Slider
+              Row(
+                children: [
+                  SizedBox(
+                    width: 28,
+                    height: 24,
+                    child: Icon(
+                      Icons.opacity_rounded,
+                      size: 16,
+                      color: subtext,
+                    ),
+                  ),
+                  Expanded(
+                    child: SliderTheme(
+                      data: SliderTheme.of(context).copyWith(
+                        trackHeight: 3,
+                        thumbShape:
+                            const RoundSliderThumbShape(enabledThumbRadius: 6.5),
+                        overlayShape:
+                            const RoundSliderOverlayShape(overlayRadius: 12),
+                        activeTrackColor: accent.withValues(alpha: 0.85),
+                        inactiveTrackColor: text.withValues(alpha: 0.12),
+                        thumbColor: accent,
+                      ),
+                      child: Slider(
+                        value: widget.opacity.clamp(0.15, 1.0),
+                        min: 0.15,
+                        max: 1.0,
+                        onChanged: widget.onOpacityChanged,
+                      ),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 38,
+                    child: Text(
+                      '%${(widget.opacity * 100).round()}',
+                      textAlign: TextAlign.end,
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: subtext,
+                      ),
+                    ),
+                  ),
+                ],
               ),
+          ] else ...[
+            const SizedBox(height: 8),
+            Text(
+              '💡 Tek parmağınla kaydır, iki parmağınla yakınlaş.',
+              style: TextStyle(fontSize: 11.5, color: subtext),
+              textAlign: TextAlign.center,
             ),
           ],
+
+          const SizedBox(height: 8),
+          // 5. Satır: Kağıt Dokusu Seçici
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Text(
+                'Kağıt:',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  color: subtext,
+                ),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Wrap(
+                  spacing: 5,
+                  runSpacing: 5,
+                  children: CanvasPaperStyle.values.map((style) {
+                    final selected = widget.paperStyle == style;
+                    return InkWell(
+                      onTap: () {
+                        HapticFeedback.selectionClick();
+                        widget.onPaperStyleChanged(style);
+                      },
+                      borderRadius: BorderRadius.circular(10),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: selected
+                              ? accent.withValues(alpha: 0.16)
+                              : text.withValues(alpha: 0.04),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: selected
+                                ? accent
+                                : text.withValues(alpha: 0.10),
+                            width: 1.2,
+                          ),
+                        ),
+                        child: Text(
+                          '${_paperEmoji(style)} ${style.label}',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: selected
+                                ? FontWeight.w800
+                                : FontWeight.w600,
+                            color: selected ? accent : subtext,
+                          ),
+                        ),
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ),
+            ],
+          ),
         ],
+      ),
+    );
+  }
+}
+
+class _QuickDockButton extends StatelessWidget {
+  const _QuickDockButton({
+    required this.tooltip,
+    required this.active,
+    required this.accentColor,
+    required this.onTap,
+    required this.child,
+  });
+
+  final String tooltip;
+  final bool active;
+  final Color accentColor;
+  final VoidCallback onTap;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: tooltip,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(18),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 140),
+          width: 38,
+          height: 38,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: active
+                ? accentColor.withValues(alpha: 0.16)
+                : Colors.transparent,
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(
+              color: active
+                  ? accentColor.withValues(alpha: 0.55)
+                  : Colors.transparent,
+              width: 1.4,
+            ),
+          ),
+          child: child,
+        ),
       ),
     );
   }

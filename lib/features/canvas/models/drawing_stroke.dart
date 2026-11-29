@@ -121,8 +121,24 @@ class DrawingPoint {
         pressure: (map['p'] as num?)?.toDouble() ?? 1.0,
       );
 
-  /// Hem sıkıştırılmış düz [x0, y0, ...] dizisini hem eski [{x, y, p}] formatını çözer.
+  /// Hem sıkıştırılmış düz [x0, y0, ...], hem {'pts': [...], 'p': [...]} hem de eski [{x, y, p}] formatını çözer.
   static List<DrawingPoint> decodeList(dynamic raw) {
+    if (raw is Map) {
+      final pts = raw['pts'];
+      final pressures = raw['p'];
+      if (pts is! List || pts.isEmpty) return [];
+      final pList = pressures is List ? pressures : const <dynamic>[];
+      final result = <DrawingPoint>[];
+      int pIdx = 0;
+      for (int i = 0; i + 1 < pts.length; i += 2) {
+        final x = (pts[i] as num).toDouble();
+        final y = (pts[i + 1] as num).toDouble();
+        final pr = pIdx < pList.length ? (pList[pIdx] as num).toDouble() : 1.0;
+        result.add(DrawingPoint(x: x, y: y, pressure: pr));
+        pIdx++;
+      }
+      return result;
+    }
     if (raw is! List || raw.isEmpty) return [];
     final first = raw.first;
     if (first is num) {
@@ -140,17 +156,24 @@ class DrawingPoint {
         .toList();
   }
 
-  /// Tüm basınçlar varsayılan (1.0) ise ağ boyutunu ~%70 küçülten düz dizi üretir.
-  static List<dynamic> encodeList(List<DrawingPoint> points, {bool compact = true}) {
-    if (compact && points.every((p) => p.pressure == 1.0)) {
-      final flat = <double>[];
-      for (final p in points) {
-        flat.add(_round1(p.x));
-        flat.add(_round1(p.y));
-      }
+  /// Tüm basınçlar 1.0 ise düz dizi [x, y, ...], değişkense {'pts': [...], 'p': [...]} üretir.
+  static dynamic encodeList(List<DrawingPoint> points, {bool compact = true}) {
+    if (!compact) {
+      return points.map((p) => p.toMap()).toList();
+    }
+    final hasPressure = points.any((p) => p.pressure != 1.0);
+    final flat = <double>[];
+    for (final p in points) {
+      flat.add(_round1(p.x));
+      flat.add(_round1(p.y));
+    }
+    if (!hasPressure) {
       return flat;
     }
-    return points.map((p) => p.toMap()).toList();
+    return {
+      'pts': flat,
+      'p': [for (final p in points) _round2(p.pressure)],
+    };
   }
 
   static double _round1(double v) => (v * 10).roundToDouble() / 10;
