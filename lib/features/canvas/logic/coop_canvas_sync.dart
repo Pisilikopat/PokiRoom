@@ -65,6 +65,8 @@ class CoopCanvasSync extends ChangeNotifier {
   final Set<String> _locallyDeletedIds = {};
   bool _pendingClear = false;
   bool _syncingDb = false;
+  bool _presetColumnAvailable = true;
+  DateTime? _lastClearedAtUtc;
 
   // Parçalı Broadcast sync takibi
   final Set<String> _handledSyncRequests = {};
@@ -131,6 +133,7 @@ class CoopCanvasSync extends ChangeNotifier {
       ..onBroadcast(event: 'stroke_delete', callback: _onRemoteDelete)
       ..onBroadcast(event: 'canvas_clear', callback: _onRemoteClear)
       ..onBroadcast(event: 'paper_style', callback: _onRemotePaperStyle)
+      ..onBroadcast(event: 'paper_preset', callback: _onRemotePaperPreset)
       ..onBroadcast(event: 'sync_request', callback: _onSyncRequest)
       ..onBroadcast(event: 'sync_response', callback: _onSyncResponseLegacy)
       ..onBroadcast(event: 'sync_response_chunk', callback: _onSyncResponseChunk)
@@ -167,8 +170,8 @@ class CoopCanvasSync extends ChangeNotifier {
   }
 
   Future<void> _onChannelSubscribed() async {
+    await _hydrateFromDb(prunePendingBeforeFlush: true);
     await _flushPendingDbOps();
-    await _hydrateFromDb();
     _sendSyncRequest();
   }
 
@@ -388,6 +391,17 @@ class CoopCanvasSync extends ChangeNotifier {
     }
   }
 
+  void _onRemotePaperPreset(Map<String, dynamic> raw) {
+    try {
+      final data = _unwrap(raw);
+      if (_isFromSelf(data)) return;
+      final preset = CanvasPaperPreset.fromName(data['preset'] as String?);
+      controller.setPaperPreset(preset);
+    } catch (e) {
+      debugPrint('[CanvasSync] paper_preset error: $e');
+    }
+  }
+
   void _onSyncRequest(Map<String, dynamic> raw) {
     try {
       final data = _unwrap(raw);
@@ -454,11 +468,13 @@ class CoopCanvasSync extends ChangeNotifier {
           .map((s) => DrawingStroke.fromMap(s.cast<String, dynamic>()))
           .toList();
       final style = CanvasPaperStyleExt.fromName(data['paperStyle'] as String?);
+      final preset = CanvasPaperPreset.fromName(data['paperPreset'] as String?);
       if (strokes.isNotEmpty) {
         controller.mergeRemoteSync(
           strokes: strokes,
           deletedIds: _locallyDeletedIds,
           remotePaperStyle: data['paperStyle'] != null ? style : null,
+          remotePaperPreset: data['paperPreset'] != null ? preset : null,
         );
       }
     } catch (e) {
@@ -514,6 +530,7 @@ class CoopCanvasSync extends ChangeNotifier {
         'batchIndex': i,
         'totalBatches': totalBatches,
         'paperStyle': controller.paperStyle.name,
+        'paperPreset': controller.paperPreset.name,
         'strokes': slice.map((s) => s.toMap(compact: true)).toList(),
       });
     }
@@ -610,6 +627,11 @@ class CoopCanvasSync extends ChangeNotifier {
     unawaited(_persistPaperStyle(style));
   }
 
+  void sendPaperPreset(CanvasPaperPreset preset) {
+    _broadcast('paper_preset', {'preset': preset.name});
+    unawaited(_persistPaperPreset(preset));
+  }
+
   void throttleCursor(Offset worldPosition) {
     if (_disposed) return;
     _pendingCursorPos = worldPosition;
@@ -643,24 +665,81 @@ class CoopCanvasSync extends ChangeNotifier {
       final msg = error.message.toLowerCase();
       return code == '42P01' ||
           code == 'PGRST205' ||
-          msg.contains('room_canvas');
+          (msg.contains('relation') && msg.contains('room_canvas'));
     }
     return false;
   }
 
-  Future<void> _hydrateFromDb() async {
+  bool _isMissingPresetFeature(Object error) {
+    if (error is PostgrestException) {
+      final code = error.code ?? '';
+      final msg = error.message.toLowerCase();
+      return code == '42703' ||
+          code == 'PGRST204' ||
+          code == 'PGRST202' ||
+          msg.contains('paper_preset') ||
+          msg.contains('canvas_set_preset');
+    }
+    return false;
+  }
+
+  Future<Map<String, dynamic>?> _fetchCanvasMetaRow() async {
+    if (_presetColumnAvailable) {
+      try {
+        return await _db
+            .from('room_canvases')
+            .select('paper_style, paper_preset, cleared_at')
+            .eq('room_id', roomId)
+            .maybeSingle();
+      } catch (e) {
+        if (_isMissingPresetFeature(e)) {
+          _presetColumnAvailable = false;
+        } else {
+          rethrow;
+        }
+      }
+    }
+    return await _db
+        .from('room_canvases')
+        .select('paper_style, cleared_at')
+        .eq('room_id', roomId)
+        .maybeSingle();
+  }
+
+  Future<void> _hydrateFromDb({bool prunePendingBeforeFlush = false}) async {
     if (_disposed || !_dbAvailable || _syncingDb) return;
     _syncingDb = true;
     try {
-      final metaRow = await _db
-          .from('room_canvases')
-          .select('paper_style')
-          .eq('room_id', roomId)
-          .maybeSingle();
+      final metaRow = await _fetchCanvasMetaRow();
 
       CanvasPaperStyle? remoteStyle;
+      CanvasPaperPreset? remotePreset;
+      int? clearedBeforeMs;
+
       if (metaRow != null) {
-        remoteStyle = CanvasPaperStyleExt.fromName(metaRow['paper_style'] as String?);
+        if (metaRow['paper_style'] != null) {
+          remoteStyle = CanvasPaperStyleExt.fromName(metaRow['paper_style'] as String?);
+        }
+        if (metaRow['paper_preset'] != null) {
+          remotePreset = CanvasPaperPreset.fromName(metaRow['paper_preset'] as String?);
+        }
+        final rawCleared = metaRow['cleared_at'] as String?;
+        final parsedCleared =
+            rawCleared != null ? DateTime.tryParse(rawCleared)?.toUtc() : null;
+        if (parsedCleared != null) {
+          final prevCleared = _lastClearedAtUtc;
+          final advanced =
+              prevCleared != null && parsedCleared.isAfter(prevCleared);
+          _lastClearedAtUtc = parsedCleared;
+          if (advanced && !_pendingClear) {
+            // Sunucuda daha yeni bir temizleme varsa eski çevrimdışı kuyruğu ayıkla (15sn saat toleransı)
+            final cutoff = parsedCleared.millisecondsSinceEpoch - 15000;
+            clearedBeforeMs = cutoff;
+            if (prunePendingBeforeFlush) {
+              _pendingDbUpserts.removeWhere((_, s) => s.createdAtMs < cutoff);
+            }
+          }
+        }
       }
 
       final rows = await _db
@@ -689,6 +768,8 @@ class CoopCanvasSync extends ChangeNotifier {
         strokes: loaded,
         deletedIds: deletedIds,
         remotePaperStyle: remoteStyle,
+        remotePaperPreset: remotePreset,
+        clearedBeforeMs: clearedBeforeMs,
       );
     } catch (e) {
       if (_isMissingTableError(e)) {
@@ -777,6 +858,23 @@ class CoopCanvasSync extends ChangeNotifier {
       });
     } catch (e) {
       if (_isMissingTableError(e)) {
+        _dbAvailable = false;
+        if (!_disposed) notifyListeners();
+      }
+    }
+  }
+
+  Future<void> _persistPaperPreset(CanvasPaperPreset preset) async {
+    if (_disposed || !_dbAvailable || !_presetColumnAvailable) return;
+    try {
+      await _db.rpc('canvas_set_preset', params: {
+        'p_room_id': roomId,
+        'p_preset': preset.name,
+      });
+    } catch (e) {
+      if (_isMissingPresetFeature(e)) {
+        _presetColumnAvailable = false;
+      } else if (_isMissingTableError(e)) {
         _dbAvailable = false;
         if (!_disposed) notifyListeners();
       }

@@ -18,6 +18,26 @@ class PartnerCursor {
   final Color color;
 }
 
+enum _HistoryOp { addStroke, deleteStroke }
+
+class _HistoryEntry {
+  const _HistoryEntry(this.op, this.stroke);
+
+  final _HistoryOp op;
+  final DrawingStroke stroke;
+}
+
+/// Undo / Redo sonrası tuvalde çizginin eklendiğini mi yoksa kaldırıldığını mı bildirir.
+class CanvasHistoryMutation {
+  const CanvasHistoryMutation({
+    required this.stroke,
+    required this.addedToCanvas,
+  });
+
+  final DrawingStroke stroke;
+  final bool addedToCanvas;
+}
+
 class CanvasController extends ChangeNotifier {
   CanvasController({
     required this.myId,
@@ -40,8 +60,9 @@ class CanvasController extends ChangeNotifier {
 
   // Tamamlanmış çizgiler (deterministik z-order sırasıyla tutulur)
   final List<DrawingStroke> _strokes = [];
-  // Geri / İleri alma yığını
-  final List<DrawingStroke> _redoStack = [];
+  // Birleştirilmiş Geri / İleri alma geçmişi (Çizgi Ekle + Çizgi Sil destekli)
+  final List<_HistoryEntry> _undoStack = [];
+  final List<_HistoryEntry> _redoStack = [];
   // Cache invalidation sayacı: _strokes her mutasyona uğradığında artar
   int _strokesRevision = 0;
 
@@ -61,12 +82,16 @@ class CanvasController extends ChangeNotifier {
   int _lastAppendMs = 0;
   double _smoothedPressure = 0.95;
 
-  // Seçili araç, kağıt ve fırça ayarları
+  // Seçili araç, kağıt stili/boyutu ve fırça ayarları
   DrawingTool selectedTool = DrawingTool.pen;
   CanvasPaperStyle paperStyle = CanvasPaperStyle.dots;
+  CanvasPaperPreset paperPreset = CanvasPaperPreset.portrait;
   Color selectedColor = const Color(0xFFE88A9A); // Poki Pembesi
   double strokeWidth = 4.0;
   double opacity = 1.0;
+
+  double get paperWidth => paperPreset.width;
+  double get paperHeight => paperPreset.height;
 
   // Zoom & Pan Dönüşüm Kontrolcüsü
   final TransformationController transformController = TransformationController();
@@ -77,8 +102,7 @@ class CanvasController extends ChangeNotifier {
   Map<String, DrawingStroke> get partnerActiveStrokes => _partnerActiveStrokes;
   PartnerCursor? get partnerCursor => _partnerCursor;
 
-  bool get canUndo =>
-      _strokes.any((s) => !isCoop || s.authorId == myId);
+  bool get canUndo => _undoStack.isNotEmpty;
   bool get canRedo => _redoStack.isNotEmpty;
 
   void setTool(DrawingTool tool) {
@@ -87,9 +111,31 @@ class CanvasController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void setPaperStyle(CanvasPaperStyle style) {
-    if (paperStyle == style) return;
+  void setPaperStyle(
+    CanvasPaperStyle style, {
+    bool adjustContrastColor = false,
+  }) {
+    var changed = paperStyle != style;
     paperStyle = style;
+
+    if (adjustContrastColor) {
+      if (style == CanvasPaperStyle.night &&
+          selectedColor.computeLuminance() < 0.08) {
+        selectedColor = const Color(0xFFFFFDF9);
+        changed = true;
+      } else if (style != CanvasPaperStyle.night &&
+          selectedColor.toARGB32() == 0xFFFFFDF9) {
+        selectedColor = const Color(0xFF2D2725);
+        changed = true;
+      }
+    }
+
+    if (changed) notifyListeners();
+  }
+
+  void setPaperPreset(CanvasPaperPreset preset) {
+    if (paperPreset == preset) return;
+    paperPreset = preset;
     notifyListeners();
   }
 
@@ -120,6 +166,14 @@ class CanvasController extends ChangeNotifier {
       Offset(p.dx.clamp(0.0, paperWidth), p.dy.clamp(0.0, paperHeight));
 
   /// Dokunma noktasının kağıt sınırları (veya kenar toleransı) içinde olup olmadığını kontrol eder.
+  bool isNearPaperPoint(Offset worldPoint, {double margin = 16.0}) =>
+      isNearPaper(
+        worldPoint,
+        paperWidth: paperWidth,
+        paperHeight: paperHeight,
+        margin: margin,
+      );
+
   static bool isNearPaper(
     Offset worldPoint, {
     double paperWidth = 1800.0,
@@ -134,11 +188,13 @@ class CanvasController extends ChangeNotifier {
 
   void startStroke(
     Offset worldPoint, {
-    double paperWidth = 1800.0,
-    double paperHeight = 2400.0,
+    double? paperWidth,
+    double? paperHeight,
   }) {
+    final pw = paperWidth ?? this.paperWidth;
+    final ph = paperHeight ?? this.paperHeight;
     _redoStack.clear();
-    final clamped = _clampToPaper(worldPoint, paperWidth, paperHeight);
+    final clamped = _clampToPaper(worldPoint, pw, ph);
     final ts = _nextTimestampMs();
     _lastAppendMs = ts;
     _smoothedPressure =
@@ -164,13 +220,15 @@ class CanvasController extends ChangeNotifier {
 
   DrawingPoint? appendPoint(
     Offset worldPoint, {
-    double paperWidth = 1800.0,
-    double paperHeight = 2400.0,
+    double? paperWidth,
+    double? paperHeight,
   }) {
     final active = _currentStroke;
     if (active == null) return null;
 
-    final clamped = _clampToPaper(worldPoint, paperWidth, paperHeight);
+    final pw = paperWidth ?? this.paperWidth;
+    final ph = paperHeight ?? this.paperHeight;
+    final clamped = _clampToPaper(worldPoint, pw, ph);
     final lastPoint = active.points.last;
     final dx = clamped.dx - lastPoint.x;
     final dy = clamped.dy - lastPoint.y;
@@ -188,7 +246,6 @@ class CanvasController extends ChangeNotifier {
     double pressure = 1.0;
     if (active.tool == DrawingTool.pen || active.tool == DrawingTool.brush) {
       final screenSpeed = (math.sqrt(distSq) * scale) / dtMs; // px/ms
-      // Yavaş çizim daha dolgun (1.12), hızlı savurma zarifçe ince (0.58)
       final targetP = (1.12 - screenSpeed * 0.28).clamp(0.58, 1.12);
       _smoothedPressure = _smoothedPressure * 0.65 + targetP * 0.35;
       pressure = _smoothedPressure;
@@ -205,6 +262,8 @@ class CanvasController extends ChangeNotifier {
     if (finished == null) return null;
     _currentStroke = null;
     _insertSorted(finished);
+    _undoStack.add(_HistoryEntry(_HistoryOp.addStroke, finished));
+    _redoStack.clear();
     notifyListeners();
     return finished;
   }
@@ -225,7 +284,8 @@ class CanvasController extends ChangeNotifier {
       final stroke = _strokes[i];
       if (_strokeHitsPoint(stroke, worldPoint, hitDistance)) {
         final deleted = _strokes.removeAt(i);
-        _redoStack.add(deleted);
+        _undoStack.add(_HistoryEntry(_HistoryOp.deleteStroke, deleted));
+        _redoStack.clear();
         _strokesRevision++;
         notifyListeners();
         return deleted;
@@ -239,8 +299,8 @@ class CanvasController extends ChangeNotifier {
       for (int i = 0; i < stroke.points.length - 1; i += 2) {
         final p1 = stroke.points[i];
         final p2 = stroke.points[i + 1];
-        final rect = Rect.fromLTRB(p1.x, p1.y, p2.x, p2.y);
-        if (rect.contains(point)) return true;
+        if (point.dy < p1.y || point.dy > p2.y) continue;
+        if (point.dx >= p1.x && point.dx <= p2.x) return true;
       }
       return false;
     }
@@ -279,6 +339,9 @@ class CanvasController extends ChangeNotifier {
   void removeStrokeById(String strokeId) {
     final beforeLen = _strokes.length;
     _strokes.removeWhere((s) => s.id == strokeId);
+    _undoStack.removeWhere(
+      (e) => e.op == _HistoryOp.addStroke && e.stroke.id == strokeId,
+    );
     final beforePartner = _partnerActiveStrokes.length;
     _partnerActiveStrokes.removeWhere((_, s) => s.id == strokeId);
     if (_strokes.length != beforeLen) {
@@ -289,29 +352,58 @@ class CanvasController extends ChangeNotifier {
     }
   }
 
-  DrawingStroke? undo() {
-    if (_strokes.isEmpty) return null;
-    final lastIndex = _strokes.lastIndexWhere((s) => !isCoop || s.authorId == myId);
-    if (lastIndex == -1) return null;
-    final removed = _strokes.removeAt(lastIndex);
-    _redoStack.add(removed);
-    _strokesRevision++;
-    notifyListeners();
-    return removed;
+  CanvasHistoryMutation? undo() {
+    while (_undoStack.isNotEmpty) {
+      final entry = _undoStack.removeLast();
+      if (entry.op == _HistoryOp.addStroke) {
+        final idx = _strokes.indexWhere((s) => s.id == entry.stroke.id);
+        if (idx == -1) continue;
+        final removed = _strokes.removeAt(idx);
+        _redoStack.add(_HistoryEntry(_HistoryOp.addStroke, removed));
+        _strokesRevision++;
+        notifyListeners();
+        return CanvasHistoryMutation(stroke: removed, addedToCanvas: false);
+      } else {
+        // Silinmiş çizgiyi geri getir
+        _insertSorted(entry.stroke);
+        _redoStack.add(entry);
+        notifyListeners();
+        return CanvasHistoryMutation(stroke: entry.stroke, addedToCanvas: true);
+      }
+    }
+    return null;
   }
 
-  DrawingStroke? redo() {
-    if (_redoStack.isEmpty) return null;
-    final restored = _redoStack.removeLast();
-    _insertSorted(restored);
-    notifyListeners();
-    return restored;
+  CanvasHistoryMutation? redo() {
+    while (_redoStack.isNotEmpty) {
+      final entry = _redoStack.removeLast();
+      if (entry.op == _HistoryOp.addStroke) {
+        _insertSorted(entry.stroke);
+        _undoStack.add(entry);
+        notifyListeners();
+        return CanvasHistoryMutation(stroke: entry.stroke, addedToCanvas: true);
+      } else {
+        final idx = _strokes.indexWhere((s) => s.id == entry.stroke.id);
+        if (idx != -1) {
+          _strokes.removeAt(idx);
+          _strokesRevision++;
+        }
+        _undoStack.add(entry);
+        notifyListeners();
+        return CanvasHistoryMutation(stroke: entry.stroke, addedToCanvas: false);
+      }
+    }
+    return null;
   }
 
   void clearCanvas() {
-    if (_strokes.isEmpty && _redoStack.isEmpty && _partnerActiveStrokes.isEmpty) {
+    if (_strokes.isEmpty &&
+        _undoStack.isEmpty &&
+        _redoStack.isEmpty &&
+        _partnerActiveStrokes.isEmpty) {
       return;
     }
+    _undoStack.clear();
     _redoStack.clear();
     _strokes.clear();
     _currentStroke = null;
@@ -382,6 +474,7 @@ class CanvasController extends ChangeNotifier {
   void onPartnerUndo(String strokeId) => removeStrokeById(strokeId);
 
   void onPartnerClear() {
+    _undoStack.clear();
     _redoStack.clear();
     _strokes.clear();
     _partnerActiveStrokes.clear();
@@ -394,6 +487,8 @@ class CanvasController extends ChangeNotifier {
     required List<DrawingStroke> strokes,
     Set<String> deletedIds = const {},
     CanvasPaperStyle? remotePaperStyle,
+    CanvasPaperPreset? remotePaperPreset,
+    int? clearedBeforeMs,
   }) {
     var changed = false;
     var strokesMutated = false;
@@ -403,9 +498,28 @@ class CanvasController extends ChangeNotifier {
       changed = true;
     }
 
+    if (remotePaperPreset != null && remotePaperPreset != paperPreset) {
+      paperPreset = remotePaperPreset;
+      changed = true;
+    }
+
+    if (clearedBeforeMs != null) {
+      final before = _strokes.length;
+      _strokes.removeWhere((s) => s.createdAtMs < clearedBeforeMs);
+      _undoStack.removeWhere((e) => e.stroke.createdAtMs < clearedBeforeMs);
+      _redoStack.removeWhere((e) => e.stroke.createdAtMs < clearedBeforeMs);
+      if (_strokes.length != before) {
+        changed = true;
+        strokesMutated = true;
+      }
+    }
+
     if (deletedIds.isNotEmpty) {
       final before = _strokes.length;
       _strokes.removeWhere((s) => deletedIds.contains(s.id));
+      _undoStack.removeWhere(
+        (e) => e.op == _HistoryOp.addStroke && deletedIds.contains(e.stroke.id),
+      );
       _partnerActiveStrokes.removeWhere((_, s) => deletedIds.contains(s.id));
       if (_strokes.length != before) {
         changed = true;
@@ -416,6 +530,7 @@ class CanvasController extends ChangeNotifier {
     final existingById = {for (final s in _strokes) s.id: s};
     for (final incoming in strokes) {
       if (incoming.id.isEmpty || deletedIds.contains(incoming.id)) continue;
+      if (clearedBeforeMs != null && incoming.createdAtMs < clearedBeforeMs) continue;
       final existing = existingById[incoming.id];
       if (existing == null || incoming.points.length > existing.points.length) {
         _strokes.removeWhere((s) => s.id == incoming.id);
@@ -454,23 +569,28 @@ class CanvasController extends ChangeNotifier {
     }
   }
 
-  /// Boya Kovası (Bucket Tool) — Z-order + silgi farkındalıklı 600x800 hızlı BFS dolgu
+  /// Boya Kovası (Bucket Tool) — Z-order + silgi farkındalıklı yüksek çözünürlüklü hızlı BFS dolgu
   DrawingStroke? fillAt({
     required Offset worldPoint,
-    required double paperWidth,
-    required double paperHeight,
+    double? paperWidth,
+    double? paperHeight,
   }) {
+    final pw = paperWidth ?? this.paperWidth;
+    final ph = paperHeight ?? this.paperHeight;
     if (worldPoint.dx < 0 ||
-        worldPoint.dx > paperWidth ||
+        worldPoint.dx > pw ||
         worldPoint.dy < 0 ||
-        worldPoint.dy > paperHeight) {
+        worldPoint.dy > ph) {
       return null;
     }
 
-    const int gridW = 600;
-    const int gridH = 800;
-    final double scaleX = gridW / paperWidth;
-    final double scaleY = gridH / paperHeight;
+    // Aktif kağıt en-boy oranını koruyarak ~480.000 hücreli yüksek çözünürlüklü grid kur
+    final double aspect = pw / ph;
+    final int gridH = (800 / math.sqrt(aspect / 0.75)).round().clamp(450, 900);
+    final int gridW = (gridH * aspect).round().clamp(450, 960);
+
+    final double scaleX = gridW / pw;
+    final double scaleY = gridH / ph;
     final double avgScale = (scaleX + scaleY) * 0.5;
 
     final grid = Uint8List(gridW * gridH);
@@ -542,7 +662,6 @@ class CanvasController extends ChangeNotifier {
       return null;
     }
 
-    // Sabit bellekli Int32List ile 4 Yönlü Hızlı BFS Flood-Fill
     final queue = Int32List(gridW * gridH);
     int head = 0;
     int tail = 0;
@@ -586,10 +705,9 @@ class CanvasController extends ChangeNotifier {
       }
     }
 
-    // Doldurulan pikselleri yatay dikdörtgen aralıklarına (span) indirge
     final fillPoints = <DrawingPoint>[];
-    final double invScaleX = paperWidth / gridW;
-    final double invScaleY = paperHeight / gridH;
+    final double invScaleX = pw / gridW;
+    final double invScaleY = ph / gridH;
 
     for (int y = 0; y < gridH; y++) {
       int x = 0;
@@ -631,6 +749,7 @@ class CanvasController extends ChangeNotifier {
     );
 
     _insertSorted(fillStroke);
+    _undoStack.add(_HistoryEntry(_HistoryOp.addStroke, fillStroke));
     _redoStack.clear();
     notifyListeners();
     return fillStroke;

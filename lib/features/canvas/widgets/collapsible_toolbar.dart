@@ -14,12 +14,14 @@ class CollapsibleToolbar extends StatefulWidget {
     required this.strokeWidth,
     required this.opacity,
     required this.paperStyle,
+    this.paperPreset = CanvasPaperPreset.portrait,
     required this.onToggleExpanded,
     required this.onToolSelected,
     required this.onColorSelected,
     required this.onWidthChanged,
     required this.onOpacityChanged,
     required this.onPaperStyleChanged,
+    this.onPaperPresetChanged,
   });
 
   final bool isExpanded;
@@ -28,12 +30,14 @@ class CollapsibleToolbar extends StatefulWidget {
   final double strokeWidth;
   final double opacity;
   final CanvasPaperStyle paperStyle;
+  final CanvasPaperPreset paperPreset;
   final ValueChanged<bool> onToggleExpanded;
   final ValueChanged<DrawingTool> onToolSelected;
   final ValueChanged<Color> onColorSelected;
   final ValueChanged<double> onWidthChanged;
   final ValueChanged<double> onOpacityChanged;
   final ValueChanged<CanvasPaperStyle> onPaperStyleChanged;
+  final ValueChanged<CanvasPaperPreset>? onPaperPresetChanged;
 
   static const List<Color> palette = [
     Color(0xFF2D2725), // Kömür Kakao
@@ -640,7 +644,114 @@ class _CollapsibleToolbarState extends State<CollapsibleToolbar> {
               ),
             ],
           ),
+
+          if (widget.onPaperPresetChanged != null) ...[
+            const SizedBox(height: 6),
+            // 6. Satır: Kağıt Boyutu / Yönü Seçici
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Text(
+                  'Boyut:',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: subtext,
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Wrap(
+                    spacing: 5,
+                    runSpacing: 5,
+                    children: CanvasPaperPreset.values.map((preset) {
+                      final selected = widget.paperPreset == preset;
+                      return InkWell(
+                        onTap: () {
+                          HapticFeedback.selectionClick();
+                          widget.onPaperPresetChanged!(preset);
+                        },
+                        borderRadius: BorderRadius.circular(10),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: selected
+                                ? accent.withValues(alpha: 0.16)
+                                : text.withValues(alpha: 0.04),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: selected
+                                  ? accent
+                                  : text.withValues(alpha: 0.10),
+                              width: 1.2,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              _PaperAspectIcon(
+                                preset: preset,
+                                color: selected ? accent : subtext,
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                preset.label,
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: selected
+                                      ? FontWeight.w800
+                                      : FontWeight.w600,
+                                  color: selected ? accent : subtext,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                ),
+              ],
+            ),
+          ],
         ],
+      ),
+    );
+  }
+}
+
+class _PaperAspectIcon extends StatelessWidget {
+  const _PaperAspectIcon({
+    required this.preset,
+    required this.color,
+  });
+
+  final CanvasPaperPreset preset;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    final Size size = switch (preset) {
+      CanvasPaperPreset.portrait => const Size(9, 13),
+      CanvasPaperPreset.landscape => const Size(13, 9),
+      CanvasPaperPreset.square => const Size(11, 11),
+      CanvasPaperPreset.wide => const Size(15, 8.5),
+    };
+    return SizedBox(
+      width: 15,
+      height: 13,
+      child: Center(
+        child: Container(
+          width: size.width,
+          height: size.height,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(2),
+            border: Border.all(color: color, width: 1.4),
+          ),
+        ),
       ),
     );
   }

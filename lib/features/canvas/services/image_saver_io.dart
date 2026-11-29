@@ -21,7 +21,9 @@ Future<String> saveImage(Uint8List bytes, String fileName) async {
       ]);
     }
   }
-  candidates.add(Directory.systemTemp);
+  if (!Platform.isAndroid) {
+    candidates.add(Directory.systemTemp);
+  }
 
   Object? lastError;
   for (final dir in candidates) {
@@ -38,5 +40,12 @@ Future<String> saveImage(Uint8List bytes, String fileName) async {
     }
   }
 
+  if (Platform.isAndroid) {
+    throw FileSystemException(
+      'Android depolama erişimi kısıtlı olduğu için doğrudan kaydedilemedi; '
+      '"Sohbete Gönder" veya "Anılara İğnele" seçeneğini kullanabilirsin 🐾',
+      lastError?.toString() ?? '',
+    );
+  }
   throw FileSystemException('Resim cihaza kaydedilemedi: $lastError');
 }

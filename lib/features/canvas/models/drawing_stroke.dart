@@ -30,6 +30,30 @@ extension CanvasPaperStyleExt on CanvasPaperStyle {
   }
 }
 
+enum CanvasPaperPreset {
+  portrait(label: 'Dikey', width: 1800.0, height: 2400.0),
+  landscape(label: 'Yatay', width: 2400.0, height: 1800.0),
+  square(label: 'Kare', width: 2000.0, height: 2000.0),
+  wide(label: 'Geniş', width: 2560.0, height: 1440.0);
+
+  const CanvasPaperPreset({
+    required this.label,
+    required this.width,
+    required this.height,
+  });
+
+  final String label;
+  final double width;
+  final double height;
+
+  static CanvasPaperPreset fromName(String? name) {
+    return CanvasPaperPreset.values.firstWhere(
+      (p) => p.name == name,
+      orElse: () => CanvasPaperPreset.portrait,
+    );
+  }
+}
+
 enum DrawingTool {
   pen, // İnce tükenmez / kurşun kalem
   brush, // Yumuşak fırça / suluboya

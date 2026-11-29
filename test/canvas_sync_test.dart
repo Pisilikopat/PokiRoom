@@ -207,11 +207,13 @@ void main() {
       controller.onPartnerStrokeEnd(sPartner);
 
       final undone = controller.undo();
-      expect(undone?.id, s1.id);
+      expect(undone?.addedToCanvas, isFalse);
+      expect(undone?.stroke.id, s1.id);
       expect(controller.strokes.map((s) => s.id).toList(), ['u2_mid']);
 
       final redone = controller.redo();
-      expect(redone?.id, s1.id);
+      expect(redone?.addedToCanvas, isTrue);
+      expect(redone?.stroke.id, s1.id);
       expect(controller.strokes.map((s) => s.id).toList(), [s1.id, 'u2_mid']);
     });
 
@@ -378,6 +380,7 @@ void main() {
       double strokeWidth = 4.0;
       double opacity = 1.0;
       CanvasPaperStyle paperStyle = CanvasPaperStyle.dots;
+      CanvasPaperPreset paperPreset = CanvasPaperPreset.portrait;
       bool expanded = false;
 
       Widget buildHarness(StateSetter setState) {
@@ -396,12 +399,15 @@ void main() {
                     strokeWidth: strokeWidth,
                     opacity: opacity,
                     paperStyle: paperStyle,
+                    paperPreset: paperPreset,
                     onToggleExpanded: (v) => setState(() => expanded = v),
                     onToolSelected: (t) => setState(() => selectedTool = t),
                     onColorSelected: (c) => setState(() => selectedColor = c),
                     onWidthChanged: (w) => setState(() => strokeWidth = w),
                     onOpacityChanged: (o) => setState(() => opacity = o),
                     onPaperStyleChanged: (p) => setState(() => paperStyle = p),
+                    onPaperPresetChanged: (pr) =>
+                        setState(() => paperPreset = pr),
                   ),
                 ),
               ),
@@ -423,7 +429,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(selectedTool, DrawingTool.pen);
 
-      // Çekmeceyi aç ve Gece kağıt stiline tıkla
+      // Çekmeceyi aç ve Gece kağıt stili + Yatay boyut seç
       await tester.tap(find.text('4px'));
       await tester.pumpAndSettle();
       expect(expanded, isTrue);
@@ -431,7 +437,143 @@ void main() {
       await tester.tap(find.textContaining('Gece'));
       await tester.pumpAndSettle();
       expect(paperStyle, CanvasPaperStyle.night);
+
+      await tester.tap(find.text('Yatay'));
+      await tester.pumpAndSettle();
+      expect(paperPreset, CanvasPaperPreset.landscape);
       expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('Step 4 features & regression guards', () {
+    test('deleteStrokeAt is unified with undo and redo history', () {
+      final controller = CanvasController(
+        myId: 'u1',
+        myNickname: 'Arda',
+        isCoop: true,
+      );
+      addTearDown(controller.dispose);
+
+      controller.startStroke(const Offset(100, 100));
+      controller.appendPoint(const Offset(220, 220));
+      final drawn = controller.endStroke()!;
+      expect(controller.strokes.length, 1);
+
+      final deleted = controller.deleteStrokeAt(const Offset(150, 150));
+      expect(deleted?.id, drawn.id);
+      expect(controller.strokes, isEmpty);
+      expect(controller.canUndo, isTrue);
+
+      // Silinen çizgiyi Geri Al ile geri getir
+      final undoneDelete = controller.undo();
+      expect(undoneDelete?.addedToCanvas, isTrue);
+      expect(undoneDelete?.stroke.id, drawn.id);
+      expect(controller.strokes.map((s) => s.id).toList(), [drawn.id]);
+
+      // İleri Al ile tekrar sil
+      final redoneDelete = controller.redo();
+      expect(redoneDelete?.addedToCanvas, isFalse);
+      expect(redoneDelete?.stroke.id, drawn.id);
+      expect(controller.strokes, isEmpty);
+    });
+
+    test('mergeRemoteSync respects clearedBeforeMs and remotePaperPreset', () {
+      final controller = CanvasController(
+        myId: 'u1',
+        myNickname: 'Arda',
+        isCoop: true,
+      );
+      addTearDown(controller.dispose);
+
+      final preClear = DrawingStroke(
+        id: 'u1_old',
+        authorId: 'u1',
+        authorNickname: 'Arda',
+        tool: DrawingTool.pen,
+        color: Colors.black,
+        strokeWidth: 4,
+        opacity: 1,
+        createdAtMs: 1000,
+        points: const [DrawingPoint(x: 20, y: 20)],
+      );
+      final postClear = DrawingStroke(
+        id: 'u2_new',
+        authorId: 'u2',
+        authorNickname: 'Yuna',
+        tool: DrawingTool.pen,
+        color: Colors.pink,
+        strokeWidth: 4,
+        opacity: 1,
+        createdAtMs: 3000,
+        points: const [DrawingPoint(x: 60, y: 60)],
+      );
+
+      controller.onPartnerStrokeEnd(preClear);
+      controller.mergeRemoteSync(
+        strokes: [postClear],
+        remotePaperPreset: CanvasPaperPreset.square,
+        clearedBeforeMs: 2000,
+      );
+
+      expect(controller.paperPreset, CanvasPaperPreset.square);
+      expect(controller.paperWidth, 2000.0);
+      expect(controller.paperHeight, 2000.0);
+      expect(controller.strokes.map((s) => s.id).toList(), ['u2_new']);
+    });
+
+    test('setPaperStyle with adjustContrastColor toggles dark and light ink automatically', () {
+      final controller = CanvasController(
+        myId: 'u1',
+        myNickname: 'Arda',
+      );
+      addTearDown(controller.dispose);
+
+      controller.selectedColor = const Color(0xFF2D2725);
+      controller.setPaperStyle(
+        CanvasPaperStyle.night,
+        adjustContrastColor: true,
+      );
+      expect(controller.selectedColor, const Color(0xFFFFFDF9));
+
+      controller.setPaperStyle(
+        CanvasPaperStyle.dots,
+        adjustContrastColor: true,
+      );
+      expect(controller.selectedColor, const Color(0xFF2D2725));
+    });
+
+    test('CanvasPaperPreset adapts bounds dynamically across orientations', () {
+      final controller = CanvasController(
+        myId: 'u1',
+        myNickname: 'Arda',
+      );
+      addTearDown(controller.dispose);
+
+      expect(
+        CanvasController.isNearPaper(
+          const Offset(2100, 500),
+          paperWidth: controller.paperWidth,
+          paperHeight: controller.paperHeight,
+        ),
+        isFalse,
+      );
+
+      controller.setPaperPreset(CanvasPaperPreset.landscape);
+      expect(controller.paperWidth, 2400.0);
+      expect(controller.paperHeight, 1800.0);
+      expect(
+        CanvasController.isNearPaper(
+          const Offset(2100, 500),
+          paperWidth: controller.paperWidth,
+          paperHeight: controller.paperHeight,
+        ),
+        isTrue,
+      );
+
+      final fillStroke = controller.fillAt(
+        worldPoint: const Offset(2100, 500),
+      );
+      expect(fillStroke, isNotNull);
     });
   });
 }

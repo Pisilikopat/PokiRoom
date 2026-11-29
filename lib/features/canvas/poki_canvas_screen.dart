@@ -47,6 +47,7 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen>
   late final CanvasController _controller;
   final CanvasRenderCache _renderCache = CanvasRenderCache();
   final ValueNotifier<Offset?> _smoothedCursorPos = ValueNotifier<Offset?>(null);
+  final ValueNotifier<Offset?> _localHoverWorldPos = ValueNotifier<Offset?>(null);
   late final Ticker _cursorTicker;
 
   CoopCanvasSync? _sync;
@@ -54,23 +55,35 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen>
   String? _resolvedPartnerNickname;
 
   bool _isToolbarExpanded = false;
-  bool _isMultiTouch = false;
-  bool _isPinching = false;
   bool _isDrawingGesture = false;
   bool _isMiddleClickPanning = false;
   Offset? _middlePanLastPos;
-  Offset? _lastFocalPoint;
-  double _lastScale = 1.0;
   bool _isSaving = false;
+
+  // Sıfır gecikmeli tek parmak çizim + kazara noktasız 2 parmak zoom durumu
+  final Map<int, Offset> _activePointers = <int, Offset>{};
+  int? _drawingPointerId;
+  Offset? _lastSinglePanScreen;
+  bool _multiTouchSession = false;
+  bool _pendingTouchCommit = false;
+  Timer? _touchGraceTimer;
+  int? _pendingTouchPointerId;
+  Offset? _pendingTouchDownScreen;
+  final List<Offset> _pendingTouchMovePoints = <Offset>[];
+  bool _hasPinchBaseline = false;
+  Offset _lastPinchFocal = Offset.zero;
+  double _lastPinchSpan = 0.0;
+  double _pinchInitialSpan = 0.0;
+  bool _isPinchZoomActive = false;
 
   bool _lastCanUndo = false;
   bool _lastCanRedo = false;
   bool _lastHasStrokes = false;
   CanvasPaperStyle _lastPaperStyle = CanvasPaperStyle.dots;
+  CanvasPaperPreset _lastPaperPreset = CanvasPaperPreset.portrait;
 
-  // Çizim kağıdı sanal boyutları (Yüksek çözünürlüklü dijital eskiz defteri)
-  static const double paperWidth = 1800.0;
-  static const double paperHeight = 2400.0;
+  double get paperWidth => _controller.paperWidth;
+  double get paperHeight => _controller.paperHeight;
 
   @override
   void initState() {
@@ -194,16 +207,27 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen>
     final canRedo = _controller.canRedo;
     final hasStrokes = _controller.strokes.isNotEmpty;
     final paperStyle = _controller.paperStyle;
+    final paperPreset = _controller.paperPreset;
+    final presetChanged = paperPreset != _lastPaperPreset;
 
     if (canUndo != _lastCanUndo ||
         canRedo != _lastCanRedo ||
         hasStrokes != _lastHasStrokes ||
-        paperStyle != _lastPaperStyle) {
+        paperStyle != _lastPaperStyle ||
+        presetChanged) {
       _lastCanUndo = canUndo;
       _lastCanRedo = canRedo;
       _lastHasStrokes = hasStrokes;
       _lastPaperStyle = paperStyle;
-      if (mounted) setState(() {});
+      _lastPaperPreset = paperPreset;
+      if (mounted) {
+        setState(() {});
+        if (presetChanged) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _fitCanvasToScreen();
+          });
+        }
+      }
     }
   }
 
@@ -280,8 +304,10 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen>
 
   @override
   void dispose() {
+    _touchGraceTimer?.cancel();
     _cursorTicker.dispose();
     _smoothedCursorPos.dispose();
+    _localHoverWorldPos.dispose();
     _renderCache.dispose();
     _canvasHeartbeatTimer?.cancel();
     if (widget.isCoop) {
@@ -297,42 +323,69 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen>
     super.dispose();
   }
 
+  void _clearPendingTouch() {
+    _touchGraceTimer?.cancel();
+    _touchGraceTimer = null;
+    _pendingTouchCommit = false;
+    _pendingTouchPointerId = null;
+    _pendingTouchDownScreen = null;
+    _pendingTouchMovePoints.clear();
+  }
+
   void _cancelLocalStrokeAndSync() {
     _isDrawingGesture = false;
+    _drawingPointerId = null;
+    _lastSinglePanScreen = null;
     final cancelled = _controller.cancelCurrentStroke();
     if (cancelled != null && widget.isCoop) {
       _sync?.sendStrokeCancel(cancelled.id);
     }
   }
 
-  // --- Dokunma & Çizim & Zoom Olayları ---
+  // --- Dokunma & Çizim & Zoom Olayları (Sıfır Gecikmeli Ham Pointer Akışı) ---
 
-  void _onScaleStart(ScaleStartDetails details) {
-    if (_isMiddleClickPanning) return;
-    if (details.pointerCount >= 2) {
-      _isMultiTouch = true;
-      _isPinching = false;
-      _lastFocalPoint = details.localFocalPoint;
-      _lastScale = 1.0;
-      _cancelLocalStrokeAndSync();
+  void _resetPinchBaseline() {
+    if (_activePointers.length < 2) {
+      _hasPinchBaseline = false;
       return;
     }
+    final pts = _activePointers.values.take(2).toList(growable: false);
+    _lastPinchFocal = (pts[0] + pts[1]) * 0.5;
+    _lastPinchSpan = (pts[0] - pts[1]).distance;
+    _pinchInitialSpan = _lastPinchSpan;
+    _isPinchZoomActive = false;
+    _hasPinchBaseline = true;
+  }
 
-    _isMultiTouch = false;
-    _isPinching = false;
-    _isDrawingGesture = false;
-    _lastFocalPoint = details.localFocalPoint;
-    _lastScale = 1.0;
+  void _flushPendingTouchCommit() {
+    if (!_pendingTouchCommit || _multiTouchSession) return;
+    final pointerId = _pendingTouchPointerId;
+    final downScreen = _pendingTouchDownScreen;
+    final queuedMoves = List<Offset>.from(_pendingTouchMovePoints);
+    _clearPendingTouch();
+    if (pointerId == null || downScreen == null) return;
 
-    // 1. Kaydır (El) Aracı: Sadece gezinme
+    _commitSinglePointerDown(pointerId, downScreen);
+    for (final pos in queuedMoves) {
+      _handleSinglePointerMove(pointerId, pos);
+    }
+  }
+
+  void _commitSinglePointerDown(int pointerId, Offset screenPos) {
     if (_controller.selectedTool == DrawingTool.hand) {
+      _drawingPointerId = pointerId;
+      _lastSinglePanScreen = screenPos;
       return;
     }
 
-    final worldPoint = _controller.toWorld(details.localFocalPoint);
+    final worldPoint = _controller.toWorld(screenPos);
 
-    // 2. Çizgi Silgisi Modu: Dokunulan çizgiyi tamamen sil
+    // Çizgi Silgisi Modu: Dokunulan çizgiyi tamamen sil + çekmeceyi kapat
     if (_controller.selectedTool == DrawingTool.strokeEraser) {
+      if (_isToolbarExpanded) {
+        setState(() => _isToolbarExpanded = false);
+      }
+      _drawingPointerId = pointerId;
       _deleteStrokeAtWorld(worldPoint);
       return;
     }
@@ -349,8 +402,11 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen>
       return;
     }
 
-    // 3. Boya Kovası (Bucket Tool): Dokunulan kapalı alanı pürüzsüz doldur
+    // Boya Kovası (Bucket Tool): Çekmeceyi kapat ve pürüzsüz doldur
     if (_controller.selectedTool == DrawingTool.bucket) {
+      if (_isToolbarExpanded) {
+        setState(() => _isToolbarExpanded = false);
+      }
       final fillStroke = _controller.fillAt(
         worldPoint: worldPoint,
         paperWidth: paperWidth,
@@ -365,10 +421,11 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen>
       return;
     }
 
-    // 4. Normal Çizim Araçları
+    // Normal Çizim Araçları (0px / 0ms yanıt!)
     if (_isToolbarExpanded) {
       setState(() => _isToolbarExpanded = false);
     }
+    _drawingPointerId = pointerId;
     _isDrawingGesture = true;
     _controller.startStroke(
       worldPoint,
@@ -380,80 +437,30 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen>
     }
   }
 
-  void _onScaleUpdate(ScaleUpdateDetails details) {
-    if (_isMiddleClickPanning) return;
-    final viewport = MediaQuery.of(context).size;
+  void _handleSinglePointerMove(int pointerId, Offset screenPos) {
+    if (_drawingPointerId != pointerId) return;
 
-    // 2 parmakla pinch zoom veya pan (veya çoklu dokunma devam ediyorsa)
-    if (details.pointerCount >= 2 || _isMultiTouch) {
-      _isMultiTouch = true;
-      // İlk parmak önce değip çizgi başlatmışsa derhal hem yerelde hem partnerde iptal et
-      _cancelLocalStrokeAndSync();
-
-      if (_lastFocalPoint != null) {
-        final delta = details.localFocalPoint - _lastFocalPoint!;
-        _lastFocalPoint = details.localFocalPoint;
-
-        final rawRatio = details.scale / _lastScale;
-        _lastScale = details.scale;
-
-        if (!_isPinching) {
-          if ((details.scale - 1.0).abs() > 0.06) {
-            _isPinching = true;
-          }
-        }
-
-        double scaleFactor = 1.0;
-        if (_isPinching && (rawRatio - 1.0).abs() >= 0.004) {
-          scaleFactor = 1.0 + (rawRatio - 1.0) * 0.85;
-        }
-
-        final matrix = _controller.transformController.value.clone();
-        final currentScale = matrix.storage[0];
-        final targetScale = (currentScale * scaleFactor).clamp(0.20, 5.0);
-        final effectiveFactor = targetScale / currentScale;
-
-        final fx = details.localFocalPoint.dx;
-        final fy = details.localFocalPoint.dy;
-        final oldTx = matrix.storage[12];
-        final oldTy = matrix.storage[13];
-
-        matrix.storage[0] = targetScale;
-        matrix.storage[5] = targetScale;
-        matrix.storage[12] = fx * (1.0 - effectiveFactor) + effectiveFactor * oldTx + delta.dx;
-        matrix.storage[13] = fy * (1.0 - effectiveFactor) + effectiveFactor * oldTy + delta.dy;
-
-        _setClampedTransform(matrix, viewport);
-      }
-      return;
-    }
-
-    // 1. Kaydır (El) Aracı: Tek parmak / mouse sürükleme ile sayfayı taşı
     if (_controller.selectedTool == DrawingTool.hand) {
-      if (_lastFocalPoint != null) {
-        final delta = details.localFocalPoint - _lastFocalPoint!;
-        _lastFocalPoint = details.localFocalPoint;
+      if (_lastSinglePanScreen != null) {
+        final delta = screenPos - _lastSinglePanScreen!;
+        _lastSinglePanScreen = screenPos;
 
         final matrix = _controller.transformController.value.clone();
         matrix.storage[12] += delta.dx;
         matrix.storage[13] += delta.dy;
-
-        _setClampedTransform(matrix, viewport);
+        _setClampedTransform(matrix, MediaQuery.of(context).size);
       }
       return;
     }
 
-    // 2. Çizgi Silgisi: Sürüklenen yoldaki tüm çizgileri sil
     if (_controller.selectedTool == DrawingTool.strokeEraser) {
-      final worldPoint = _controller.toWorld(details.localFocalPoint);
-      _deleteStrokeAtWorld(worldPoint);
+      _deleteStrokeAtWorld(_controller.toWorld(screenPos));
       return;
     }
 
     if (!_isDrawingGesture) return;
 
-    // 3. Normal Çizim (CustomPainter listenable olduğu için widget ağaç rebuild olmaz)
-    final worldPoint = _controller.toWorld(details.localFocalPoint);
+    final worldPoint = _controller.toWorld(screenPos);
     final added = _controller.appendPoint(
       worldPoint,
       paperWidth: paperWidth,
@@ -470,26 +477,223 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen>
     }
   }
 
-  void _onScaleEnd(ScaleEndDetails details) {
-    if (_isMultiTouch) {
-      _isMultiTouch = false;
-      _isPinching = false;
-      _isDrawingGesture = false;
-      _lastFocalPoint = null;
-      _lastScale = 1.0;
-    } else if (_controller.selectedTool == DrawingTool.hand) {
-      _lastFocalPoint = null;
-    } else if (_controller.selectedTool == DrawingTool.strokeEraser) {
-      // Çizgi silgisi bitti
-    } else if (_isDrawingGesture) {
-      _isDrawingGesture = false;
-      final finished = _controller.endStroke();
-      if (finished != null && widget.isCoop) {
-        _sync?.sendStrokeEnd(finished);
+  void _onPointerDown(PointerDownEvent event) {
+    // Bilgisayarda mouse orta tuşu ile kaydırma
+    if ((event.buttons & kMiddleMouseButton) != 0) {
+      _isMiddleClickPanning = true;
+      _middlePanLastPos = event.localPosition;
+      _clearPendingTouch();
+      _cancelLocalStrokeAndSync();
+      setState(() {});
+      return;
+    }
+
+    // Masaüstü sağ tıklamayı çizim olarak algılama
+    if (event.kind == PointerDeviceKind.mouse &&
+        (event.buttons & kPrimaryMouseButton) == 0) {
+      return;
+    }
+
+    if (event.kind == PointerDeviceKind.touch) {
+      _localHoverWorldPos.value = null;
+    } else if (event.kind == PointerDeviceKind.mouse) {
+      _localHoverWorldPos.value = _controller.toWorld(event.localPosition);
+    }
+
+    _activePointers[event.pointer] = event.localPosition;
+
+    if (_activePointers.length >= 2 || _multiTouchSession) {
+      _multiTouchSession = true;
+      _clearPendingTouch();
+      _cancelLocalStrokeAndSync();
+      _resetPinchBaseline();
+      return;
+    }
+
+    if (_controller.selectedTool == DrawingTool.hand) {
+      _commitSinglePointerDown(event.pointer, event.localPosition);
+      return;
+    }
+
+    // Touch'ta 2. parmak pinch kararını yakalamak için kısa (55ms / 8px) tampon
+    // Mouse & Stylus doğrudan 0ms başlar!
+    if (event.kind == PointerDeviceKind.touch) {
+      _clearPendingTouch();
+      _pendingTouchCommit = true;
+      _pendingTouchPointerId = event.pointer;
+      _pendingTouchDownScreen = event.localPosition;
+      _touchGraceTimer = Timer(const Duration(milliseconds: 55), () {
+        if (mounted) _flushPendingTouchCommit();
+      });
+    } else {
+      _commitSinglePointerDown(event.pointer, event.localPosition);
+    }
+  }
+
+  void _onPointerMove(PointerMoveEvent event) {
+    if (_isMiddleClickPanning && _middlePanLastPos != null) {
+      final delta = event.localPosition - _middlePanLastPos!;
+      _middlePanLastPos = event.localPosition;
+
+      final matrix = _controller.transformController.value.clone();
+      matrix.storage[12] += delta.dx;
+      matrix.storage[13] += delta.dy;
+      _setClampedTransform(matrix, MediaQuery.of(context).size);
+      return;
+    }
+
+    if (event.kind == PointerDeviceKind.mouse) {
+      _localHoverWorldPos.value = _controller.toWorld(event.localPosition);
+    }
+
+    if (!_activePointers.containsKey(event.pointer)) return;
+    _activePointers[event.pointer] = event.localPosition;
+
+    if (_multiTouchSession) {
+      if (_activePointers.length < 2) return;
+      if (!_hasPinchBaseline) {
+        _resetPinchBaseline();
+        return;
+      }
+
+      final pts = _activePointers.values.take(2).toList(growable: false);
+      final focal = (pts[0] + pts[1]) * 0.5;
+      final span = (pts[0] - pts[1]).distance;
+      final delta = focal - _lastPinchFocal;
+      _lastPinchFocal = focal;
+
+      if (!_isPinchZoomActive && _pinchInitialSpan > 12.0) {
+        if ((span - _pinchInitialSpan).abs() > 14.0 ||
+            ((span / _pinchInitialSpan) - 1.0).abs() > 0.06) {
+          _isPinchZoomActive = true;
+        }
+      }
+
+      double scaleFactor = 1.0;
+      if (_isPinchZoomActive && _lastPinchSpan > 12.0 && span > 12.0) {
+        final rawRatio = span / _lastPinchSpan;
+        if ((rawRatio - 1.0).abs() >= 0.003) {
+          scaleFactor = (1.0 + (rawRatio - 1.0) * 0.85).clamp(0.5, 2.0);
+        }
+      }
+      _lastPinchSpan = span;
+
+      final matrix = _controller.transformController.value.clone();
+      final currentScale = matrix.storage[0];
+      final targetScale = (currentScale * scaleFactor).clamp(0.20, 5.0);
+      final effectiveFactor = targetScale / currentScale;
+
+      final oldTx = matrix.storage[12];
+      final oldTy = matrix.storage[13];
+
+      matrix.storage[0] = targetScale;
+      matrix.storage[5] = targetScale;
+      matrix.storage[12] =
+          focal.dx * (1.0 - effectiveFactor) + effectiveFactor * oldTx + delta.dx;
+      matrix.storage[13] =
+          focal.dy * (1.0 - effectiveFactor) + effectiveFactor * oldTy + delta.dy;
+
+      _setClampedTransform(matrix, MediaQuery.of(context).size);
+      return;
+    }
+
+    if (_pendingTouchCommit && event.pointer == _pendingTouchPointerId) {
+      _pendingTouchMovePoints.add(event.localPosition);
+      if ((event.localPosition - _pendingTouchDownScreen!).distance >= 8.0) {
+        _flushPendingTouchCommit();
+      }
+      return;
+    }
+
+    _handleSinglePointerMove(event.pointer, event.localPosition);
+  }
+
+  void _onPointerUp(PointerUpEvent event) {
+    if (_isMiddleClickPanning) {
+      _isMiddleClickPanning = false;
+      _middlePanLastPos = null;
+      setState(() {});
+    }
+
+    // Hızlı tek dokunuş (0px / <55ms tap): parmak kalkarken noktayı veya kovayı hemen işle
+    if (_pendingTouchCommit &&
+        !_multiTouchSession &&
+        event.pointer == _pendingTouchPointerId) {
+      _flushPendingTouchCommit();
+    }
+
+    _activePointers.remove(event.pointer);
+
+    if (_multiTouchSession) {
+      if (_activePointers.isEmpty) {
+        _multiTouchSession = false;
+        _hasPinchBaseline = false;
+        _isPinchZoomActive = false;
+      } else {
+        // Kalan parmağın çizgi veya sıçrama yapmasını engelle
+        _hasPinchBaseline = false;
+      }
+      if (widget.isCoop && _activePointers.isEmpty) {
+        _sync?.sendCursorHide();
+      }
+      return;
+    }
+
+    if (_drawingPointerId == event.pointer) {
+      _drawingPointerId = null;
+      _lastSinglePanScreen = null;
+      if (_isDrawingGesture) {
+        _isDrawingGesture = false;
+        final finished = _controller.endStroke();
+        if (finished != null && widget.isCoop) {
+          _sync?.sendStrokeEnd(finished);
+        }
       }
     }
-    if (widget.isCoop) {
+
+    if (widget.isCoop && _activePointers.isEmpty) {
       _sync?.sendCursorHide();
+    }
+  }
+
+  void _onPointerCancel(PointerCancelEvent event) {
+    if (_isMiddleClickPanning) {
+      _isMiddleClickPanning = false;
+      _middlePanLastPos = null;
+      setState(() {});
+    }
+
+    _activePointers.remove(event.pointer);
+    if (event.pointer == _pendingTouchPointerId) {
+      _clearPendingTouch();
+    }
+    if (event.pointer == _drawingPointerId) {
+      _cancelLocalStrokeAndSync();
+    }
+
+    if (_activePointers.isEmpty) {
+      _multiTouchSession = false;
+      _hasPinchBaseline = false;
+      _isPinchZoomActive = false;
+      if (widget.isCoop) {
+        _sync?.sendCursorHide();
+      }
+    } else {
+      _hasPinchBaseline = false;
+    }
+  }
+
+  void _onPointerSignal(PointerSignalEvent pointerSignal) {
+    if (pointerSignal is PointerScrollEvent) {
+      final delta = pointerSignal.scrollDelta.dy;
+      if (delta == 0) return;
+
+      final factor = delta < 0 ? 1.12 : 0.89;
+      _zoomAtFocal(
+        factor,
+        pointerSignal.localPosition,
+        MediaQuery.of(context).size,
+      );
     }
   }
 
@@ -503,17 +707,26 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen>
     }
   }
 
+  void _syncMutation(CanvasHistoryMutation mutation) {
+    if (!widget.isCoop) return;
+    if (mutation.addedToCanvas) {
+      _sync?.sendRedo(mutation.stroke);
+    } else {
+      _sync?.sendUndo(mutation.stroke.id);
+    }
+  }
+
   void _onUndo() {
-    final undone = _controller.undo();
-    if (undone != null && widget.isCoop) {
-      _sync?.sendUndo(undone.id);
+    final mutation = _controller.undo();
+    if (mutation != null) {
+      _syncMutation(mutation);
     }
   }
 
   void _onRedo() {
-    final redone = _controller.redo();
-    if (redone != null && widget.isCoop) {
-      _sync?.sendRedo(redone);
+    final mutation = _controller.redo();
+    if (mutation != null) {
+      _syncMutation(mutation);
     }
   }
 
@@ -688,7 +901,9 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen>
               ListTile(
                 leading: const Icon(Icons.download_rounded),
                 title: const Text('Cihaza İndir / Kaydet'),
-                subtitle: const Text('Tam çözünürlüklü PNG (1800×2400)'),
+                subtitle: Text(
+                  'Tam çözünürlüklü PNG (${paperWidth.round()}×${paperHeight.round()})',
+                ),
                 onTap: () => Navigator.pop(ctx, 'download'),
               ),
               ListTile(
@@ -806,88 +1021,50 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen>
         child: SafeArea(
         child: Stack(
           children: [
-            // 1. Bilgisayar Mouse Scroll + Dokunmatik İnteraktif Çizim Alanı
+            // 1. Bilgisayar Mouse + Sıfır Gecikmeli Dokunmatik İnteraktif Çizim Alanı
             Positioned.fill(
-              child: Listener(
-                onPointerDown: (event) {
-                  // Bilgisayarda mouse orta tuşu (tekerlek tuşu / kMiddleMouseButton) ile basılı tutup kaydırma
-                  if ((event.buttons & kMiddleMouseButton) != 0) {
-                    _isMiddleClickPanning = true;
-                    _middlePanLastPos = event.localPosition;
-                    _cancelLocalStrokeAndSync();
-                    setState(() {});
+              child: MouseRegion(
+                cursor: _isMiddleClickPanning
+                    ? SystemMouseCursors.grabbing
+                    : (_controller.selectedTool == DrawingTool.hand
+                        ? SystemMouseCursors.grab
+                        : SystemMouseCursors.precise),
+                onHover: (event) {
+                  if (_isMiddleClickPanning) return;
+                  if (event.kind == PointerDeviceKind.mouse) {
+                    _localHoverWorldPos.value =
+                        _controller.toWorld(event.localPosition);
                   }
-                },
-                onPointerMove: (event) {
-                  if (_isMiddleClickPanning && _middlePanLastPos != null) {
-                    final delta = event.localPosition - _middlePanLastPos!;
-                    _middlePanLastPos = event.localPosition;
-
-                    final matrix = _controller.transformController.value.clone();
-                    matrix.storage[12] += delta.dx;
-                    matrix.storage[13] += delta.dy;
-                    _setClampedTransform(matrix, MediaQuery.of(context).size);
-                  }
-                },
-                onPointerUp: (event) {
-                  if (_isMiddleClickPanning) {
-                    _isMiddleClickPanning = false;
-                    _middlePanLastPos = null;
-                    setState(() {});
-                  }
-                },
-                onPointerCancel: (event) {
-                  if (_isMiddleClickPanning) {
-                    _isMiddleClickPanning = false;
-                    _middlePanLastPos = null;
-                    setState(() {});
-                  }
-                },
-                onPointerSignal: (pointerSignal) {
-                  // Bilgisayarda mouse tekerleğiyle yakınlaşma / uzaklaşma
-                  if (pointerSignal is PointerScrollEvent) {
-                    final delta = pointerSignal.scrollDelta.dy;
-                    if (delta == 0) return;
-
-                    final factor = delta < 0 ? 1.12 : 0.89;
-                    _zoomAtFocal(
-                      factor,
-                      pointerSignal.localPosition,
-                      MediaQuery.of(context).size,
+                  if (widget.isCoop) {
+                    _sync?.throttleCursor(
+                      _controller.toWorld(event.localPosition),
                     );
                   }
                 },
-                child: MouseRegion(
-                  cursor: _isMiddleClickPanning
-                      ? SystemMouseCursors.grabbing
-                      : (_controller.selectedTool == DrawingTool.hand
-                          ? SystemMouseCursors.grab
-                          : SystemMouseCursors.precise),
-                  onHover: widget.isCoop
-                      ? (event) {
-                          if (_isMiddleClickPanning) return;
-                          _sync?.throttleCursor(_controller.toWorld(event.localPosition));
-                        }
-                      : null,
-                  onExit: widget.isCoop
-                      ? (_) => _sync?.sendCursorHide()
-                      : null,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onScaleStart: _onScaleStart,
-                    onScaleUpdate: _onScaleUpdate,
-                    onScaleEnd: _onScaleEnd,
-                    child: RepaintBoundary(
-                      child: CustomPaint(
-                        painter: PokiCanvasPainter(
-                          controller: _controller,
-                          cache: _renderCache,
-                          paperWidth: paperWidth,
-                          paperHeight: paperHeight,
-                          smoothedCursorPos: _smoothedCursorPos,
-                        ),
-                        size: Size.infinite,
+                onExit: (_) {
+                  _localHoverWorldPos.value = null;
+                  if (widget.isCoop) {
+                    _sync?.sendCursorHide();
+                  }
+                },
+                child: Listener(
+                  behavior: HitTestBehavior.opaque,
+                  onPointerDown: _onPointerDown,
+                  onPointerMove: _onPointerMove,
+                  onPointerUp: _onPointerUp,
+                  onPointerCancel: _onPointerCancel,
+                  onPointerSignal: _onPointerSignal,
+                  child: RepaintBoundary(
+                    child: CustomPaint(
+                      painter: PokiCanvasPainter(
+                        controller: _controller,
+                        cache: _renderCache,
+                        paperWidth: paperWidth,
+                        paperHeight: paperHeight,
+                        smoothedCursorPos: _smoothedCursorPos,
+                        hoverWorldPos: _localHoverWorldPos,
                       ),
+                      size: Size.infinite,
                     ),
                   ),
                 ),
@@ -1137,6 +1314,7 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen>
                   strokeWidth: _controller.strokeWidth,
                   opacity: _controller.opacity,
                   paperStyle: _controller.paperStyle,
+                  paperPreset: _controller.paperPreset,
                   onToggleExpanded: (val) {
                     setState(() => _isToolbarExpanded = val);
                   },
@@ -1154,14 +1332,29 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen>
                     setState(() => _controller.opacity = op);
                   },
                   onPaperStyleChanged: (style) {
-                    _controller.setPaperStyle(style);
+                    _controller.setPaperStyle(style, adjustContrastColor: true);
                     if (widget.isCoop) {
                       _sync?.sendPaperStyle(style);
                     }
                     setState(() {});
                   },
+                  onPaperPresetChanged: (preset) {
+                    if (_controller.paperPreset == preset) return;
+                    _controller.setPaperPreset(preset);
+                    if (widget.isCoop) {
+                      _sync?.sendPaperPreset(preset);
+                    }
+                    setState(() {});
+                  },
                 ),
               ),
+            ),
+
+            // 4. Sağ Üst İnce Yakınlaştırma (%) Göstergesi (Dokununca Ekrana Sığdırır)
+            Positioned(
+              top: 58,
+              right: 14,
+              child: _buildZoomBadge(context),
             ),
           ],
         ),
@@ -1169,6 +1362,64 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen>
       ),
     ),
     ),
+    );
+  }
+
+  Widget _buildZoomBadge(BuildContext context) {
+    final surface = PokiColors.surfaceOf(context);
+    final text = PokiColors.textOf(context);
+    return ValueListenableBuilder<Matrix4>(
+      valueListenable: _controller.transformController,
+      builder: (context, matrix, _) {
+        final pct = (matrix.storage[0] * 100).round();
+        return Tooltip(
+          message: 'Yakınlaştırma (Ekrana sığdırmak için dokun)',
+          child: Material(
+            color: Colors.transparent,
+            child: InkWell(
+              onTap: _fitCanvasToScreen,
+              borderRadius: BorderRadius.circular(12),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
+                decoration: BoxDecoration(
+                  color: surface.withValues(alpha: 0.84),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: text.withValues(alpha: 0.10),
+                    width: 1,
+                  ),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.04),
+                      blurRadius: 6,
+                      offset: const Offset(0, 2),
+                    ),
+                  ],
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.zoom_in_rounded,
+                      size: 12,
+                      color: text.withValues(alpha: 0.55),
+                    ),
+                    const SizedBox(width: 3),
+                    Text(
+                      '%$pct',
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w700,
+                        color: text.withValues(alpha: 0.72),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 

@@ -5,11 +5,13 @@
 
 -- 1) Oda Tuval Meta Verisi (Kağıt stili, temizlenme zamanı)
 create table if not exists public.room_canvases (
-  room_id      uuid primary key references public.rooms (id) on delete cascade,
-  paper_style  text not null default 'dots'
-               check (paper_style in ('dots', 'grid', 'plain', 'night')),
-  cleared_at   timestamptz not null default now(),
-  updated_at   timestamptz not null default now()
+  room_id       uuid primary key references public.rooms (id) on delete cascade,
+  paper_style   text not null default 'dots'
+                check (paper_style in ('dots', 'grid', 'plain', 'night')),
+  paper_preset  text not null default 'portrait'
+                check (paper_preset in ('portrait', 'landscape', 'square', 'wide')),
+  cleared_at    timestamptz not null default now(),
+  updated_at    timestamptz not null default now()
 );
 
 -- 2) Çakışmasız Satır Bazlı Çizim Geçmişi (Soft-delete ile Undo/Redo uyumlu)
@@ -163,6 +165,34 @@ begin
   values (p_room_id, p_style, now())
   on conflict (room_id) do update
     set paper_style = excluded.paper_style,
+        updated_at = now();
+end;
+$$;
+
+-- 5b) Kağıt Boyutu / Yönü Güncelleme RPC
+create or replace function public.canvas_set_preset(p_room_id uuid, p_preset text)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if p_preset not in ('portrait', 'landscape', 'square', 'wide') then
+    raise exception 'Geçersiz kağıt boyutu: %', p_preset;
+  end if;
+
+  if not exists (
+    select 1 from public.rooms r
+    where r.id = p_room_id
+      and (r.user1_id = auth.uid() or r.user2_id = auth.uid())
+  ) then
+    raise exception 'Bu tuvali güncelleme yetkiniz yok.';
+  end if;
+
+  insert into public.room_canvases (room_id, paper_preset, updated_at)
+  values (p_room_id, p_preset, now())
+  on conflict (room_id) do update
+    set paper_preset = excluded.paper_preset,
         updated_at = now();
 end;
 $$;

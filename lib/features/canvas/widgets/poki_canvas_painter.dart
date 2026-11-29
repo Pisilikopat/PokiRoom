@@ -88,14 +88,18 @@ class PokiCanvasPainter extends CustomPainter {
   PokiCanvasPainter({
     required this.controller,
     required this.cache,
-    required this.paperWidth,
-    required this.paperHeight,
+    double? paperWidth,
+    double? paperHeight,
     this.smoothedCursorPos,
-  }) : super(
+    this.hoverWorldPos,
+  })  : paperWidth = paperWidth ?? controller.paperWidth,
+        paperHeight = paperHeight ?? controller.paperHeight,
+        super(
           repaint: Listenable.merge([
             controller,
             controller.transformController,
             if (smoothedCursorPos != null) smoothedCursorPos,
+            if (hoverWorldPos != null) hoverWorldPos,
           ]),
         );
 
@@ -104,6 +108,7 @@ class PokiCanvasPainter extends CustomPainter {
   final double paperWidth;
   final double paperHeight;
   final ValueListenable<Offset?>? smoothedCursorPos;
+  final ValueListenable<Offset?>? hoverWorldPos;
 
   static const Color paperBg = Color(0xFFFFFDF8);
   static const Color paperBorder = Color(0xFFEBE4D8);
@@ -183,7 +188,61 @@ class PokiCanvasPainter extends CustomPainter {
     }
 
     canvas.restore(); // clip
+
+    // 4. Masaüstü fare üzerine gelince fırça/silgi çap önizleme halkası
+    final hoverPos = hoverWorldPos?.value;
+    if (hoverPos != null &&
+        CanvasController.isNearPaper(
+          hoverPos,
+          paperWidth: paperWidth,
+          paperHeight: paperHeight,
+          margin: 24.0,
+        )) {
+      _drawHoverBrushPreview(canvas, hoverPos, matrix.storage[0]);
+    }
+
     canvas.restore(); // transform
+  }
+
+  void _drawHoverBrushPreview(
+    Canvas canvas,
+    Offset worldPos,
+    double zoomScale,
+  ) {
+    final tool = controller.selectedTool;
+    if (tool == DrawingTool.hand || tool == DrawingTool.bucket) return;
+
+    final invScale = (1.0 / (zoomScale <= 0 ? 1.0 : zoomScale)).clamp(0.15, 4.0);
+    final radius = (controller.strokeWidth * 0.5).clamp(2.0, 48.0);
+    final isEraser =
+        tool == DrawingTool.eraser || tool == DrawingTool.strokeEraser;
+    final isNight = controller.paperStyle == CanvasPaperStyle.night;
+
+    final outerColor = isNight
+        ? Colors.black.withValues(alpha: 0.55)
+        : Colors.white.withValues(alpha: 0.80);
+    final innerColor = isEraser
+        ? const Color(0xFFE05263).withValues(alpha: 0.88)
+        : (isNight
+            ? Colors.white.withValues(alpha: 0.88)
+            : const Color(0xFF2D2725).withValues(alpha: 0.75));
+
+    canvas.drawCircle(
+      worldPos,
+      radius,
+      Paint()
+        ..color = outerColor
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2.6 * invScale,
+    );
+    canvas.drawCircle(
+      worldPos,
+      radius,
+      Paint()
+        ..color = innerColor
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.3 * invScale,
+    );
   }
 
   /// Kağıt zeminini, gölgesini ve kılavuz dokusunu çizer (ekran & PNG export paylaşır).
@@ -726,6 +785,7 @@ class PokiCanvasPainter extends CustomPainter {
         oldDelegate.cache != cache ||
         oldDelegate.paperWidth != paperWidth ||
         oldDelegate.paperHeight != paperHeight ||
-        oldDelegate.smoothedCursorPos != smoothedCursorPos;
+        oldDelegate.smoothedCursorPos != smoothedCursorPos ||
+        oldDelegate.hoverWorldPos != hoverWorldPos;
   }
 }
