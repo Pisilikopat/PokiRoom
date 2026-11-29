@@ -615,6 +615,8 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
             builder: (_) => PokiCanvasScreen(
               roomId: widget.roomId,
               isCoop: true,
+              myNickname: _me?.nickname,
+              partnerNickname: _partner?.nickname ?? invite.hostNickname,
             ),
           ),
         );

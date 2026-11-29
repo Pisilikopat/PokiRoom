@@ -1,8 +1,6 @@
-import 'dart:async';
-import '../../data/services/game_lobby_service.dart';
-// Poki Tuval & İki Pati Bir Tuval - v1.1.0
+// Poki Tuval & İki Pati Bir Tuval - v2.0.0 (Step 1: Connection & Sync)
 // lib/features/canvas/poki_canvas_screen.dart
-import 'dart:typed_data';
+import 'dart:async';
 import 'dart:ui' as ui;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -10,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../core/theme/poki_theme.dart';
+import '../../data/services/game_lobby_service.dart';
 import '../../data/services/room_presence.dart';
 import 'logic/canvas_controller.dart';
 import 'logic/coop_canvas_sync.dart';
@@ -23,10 +22,14 @@ class PokiCanvasScreen extends StatefulWidget {
     super.key,
     required this.roomId,
     this.isCoop = false,
+    this.myNickname,
+    this.partnerNickname,
   });
 
   final String roomId;
   final bool isCoop;
+  final String? myNickname;
+  final String? partnerNickname;
 
   @override
   State<PokiCanvasScreen> createState() => _PokiCanvasScreenState();
@@ -36,6 +39,7 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen> {
   late final CanvasController _controller;
   CoopCanvasSync? _sync;
   Timer? _canvasHeartbeatTimer;
+  String? _resolvedPartnerNickname;
 
   bool _isToolbarExpanded = false;
   bool _isMultiTouch = false;
@@ -55,23 +59,36 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen> {
     super.initState();
     final client = Supabase.instance.client;
     final myId = client.auth.currentUser?.id ?? 'anon';
-    final myNickname = client.auth.currentUser?.userMetadata?['nickname'] as String? ?? 'Poki';
+    final initialMyNick = widget.myNickname?.trim().isNotEmpty == true
+        ? widget.myNickname!.trim()
+        : (client.auth.currentUser?.userMetadata?['nickname'] as String? ?? 'Poki');
+    _resolvedPartnerNickname = widget.partnerNickname?.trim().isNotEmpty == true
+        ? widget.partnerNickname!.trim()
+        : null;
 
     _controller = CanvasController(
       myId: myId,
-      myNickname: myNickname,
+      myNickname: initialMyNick,
       isCoop: widget.isCoop,
     );
     _controller.addListener(_onCanvasUpdated);
 
     if (widget.isCoop) {
-      _sync = CoopCanvasSync(roomId: widget.roomId, controller: _controller);
-      _sync!.init();
-      GameLobbyService.instance.notifyInCanvas(active: true);
+      _sync = CoopCanvasSync(roomId: widget.roomId, controller: _controller)
+        ..addListener(_onSyncUpdated)
+        ..init();
+      GameLobbyService.instance.notifyInCanvas(
+        active: true,
+        myNickname: _controller.myNickname,
+      );
       _canvasHeartbeatTimer = Timer.periodic(
         const Duration(seconds: 5),
-        (_) => GameLobbyService.instance.notifyInCanvas(active: true),
+        (_) => GameLobbyService.instance.notifyInCanvas(
+          active: true,
+          myNickname: _controller.myNickname,
+        ),
       );
+      _loadNicknames();
     }
 
     RoomPresence.current?.setActivity(PokiActivity.inApp);
@@ -82,7 +99,48 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen> {
     });
   }
 
+  Future<void> _loadNicknames() async {
+    try {
+      final client = Supabase.instance.client;
+      final myId = client.auth.currentUser?.id;
+      final roomRes = await client
+          .from('rooms')
+          .select('user1_id, user2_id')
+          .eq('id', widget.roomId)
+          .maybeSingle();
+      if (roomRes == null || !mounted) return;
+
+      final ids = [
+        roomRes['user1_id'] as String?,
+        roomRes['user2_id'] as String?,
+      ].whereType<String>().toList();
+      if (ids.isEmpty) return;
+
+      final usersRes = await client
+          .from('users')
+          .select('id, nickname')
+          .inFilter('id', ids);
+
+      for (final u in usersRes) {
+        final uid = u['id'] as String?;
+        final nick = (u['nickname'] as String?)?.trim();
+        if (uid == null || nick == null || nick.isEmpty) continue;
+        if (uid == myId) {
+          _controller.updateMyNickname(nick);
+          _sync?.updatePresenceNickname();
+        } else {
+          _resolvedPartnerNickname = nick;
+        }
+      }
+      if (mounted) setState(() {});
+    } catch (_) {}
+  }
+
   void _onCanvasUpdated() {
+    if (mounted) setState(() {});
+  }
+
+  void _onSyncUpdated() {
     if (mounted) setState(() {});
   }
 
@@ -132,12 +190,23 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen> {
   void dispose() {
     _canvasHeartbeatTimer?.cancel();
     if (widget.isCoop) {
-      GameLobbyService.instance.notifyInCanvas(active: false);
+      GameLobbyService.instance.notifyInCanvas(
+        active: false,
+        myNickname: _controller.myNickname,
+      );
     }
+    _sync?.removeListener(_onSyncUpdated);
     _sync?.dispose();
     _controller.removeListener(_onCanvasUpdated);
     _controller.dispose();
     super.dispose();
+  }
+
+  void _cancelLocalStrokeAndSync() {
+    final cancelled = _controller.cancelCurrentStroke();
+    if (cancelled != null && widget.isCoop) {
+      _sync?.sendStrokeCancel(cancelled.id);
+    }
   }
 
   // --- Dokunma & Çizim & Zoom Olayları ---
@@ -149,7 +218,7 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen> {
       _isPinching = false;
       _lastFocalPoint = details.localFocalPoint;
       _lastScale = 1.0;
-      _controller.cancelCurrentStroke();
+      _cancelLocalStrokeAndSync();
       return;
     }
 
@@ -181,8 +250,7 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen> {
       if (fillStroke != null) {
         HapticFeedback.lightImpact();
         if (widget.isCoop) {
-          _sync?.sendStrokeStart(fillStroke);
-          _sync?.sendStrokeEnd(fillStroke);
+          _sync?.sendOneShotStroke(fillStroke);
         }
       }
       return;
@@ -204,8 +272,8 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen> {
     // 2 parmakla pinch zoom veya pan (veya çoklu dokunma devam ediyorsa)
     if (details.pointerCount >= 2 || _isMultiTouch) {
       _isMultiTouch = true;
-      // İlk parmak önce değip çizgi başlatmışsa derhal iptal et
-      _controller.cancelCurrentStroke();
+      // İlk parmak önce değip çizgi başlatmışsa derhal hem yerelde hem partnerde iptal et
+      _cancelLocalStrokeAndSync();
 
       if (_lastFocalPoint != null) {
         final delta = details.localFocalPoint - _lastFocalPoint!;
@@ -306,6 +374,9 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen> {
         _sync?.sendStrokeEnd(finished);
       }
     }
+    if (widget.isCoop) {
+      _sync?.sendCursorHide();
+    }
   }
 
   void _deleteStrokeAtWorld(Offset worldPoint) {
@@ -326,7 +397,10 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen> {
   }
 
   void _onRedo() {
-    _controller.redo();
+    final redone = _controller.redo();
+    if (redone != null && widget.isCoop) {
+      _sync?.sendRedo(redone);
+    }
   }
 
   void _onClear() {
@@ -498,7 +572,7 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen> {
                   if ((event.buttons & kMiddleMouseButton) != 0) {
                     _isMiddleClickPanning = true;
                     _middlePanLastPos = event.localPosition;
-                    _controller.cancelCurrentStroke();
+                    _cancelLocalStrokeAndSync();
                     setState(() {});
                   }
                 },
@@ -563,6 +637,15 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen> {
                       : (_controller.selectedTool == DrawingTool.hand
                           ? SystemMouseCursors.grab
                           : SystemMouseCursors.precise),
+                  onHover: widget.isCoop
+                      ? (event) {
+                          if (_isMiddleClickPanning) return;
+                          _sync?.throttleCursor(_controller.toWorld(event.localPosition));
+                        }
+                      : null,
+                  onExit: widget.isCoop
+                      ? (_) => _sync?.sendCursorHide()
+                      : null,
                   child: GestureDetector(
                     behavior: HitTestBehavior.opaque,
                     onScaleStart: _onScaleStart,
@@ -631,16 +714,9 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen> {
                               color: textColor,
                             ),
                           ),
-                          if (widget.isCoop) ...[
-                            const SizedBox(width: 6),
-                            Container(
-                              width: 7,
-                              height: 7,
-                              decoration: const BoxDecoration(
-                                color: Color(0xFF67C29C),
-                                shape: BoxShape.circle,
-                              ),
-                            ),
+                          if (widget.isCoop && _sync != null) ...[
+                            const SizedBox(width: 8),
+                            _buildConnectionPill(context, _sync!, isWide: isWide),
                           ],
                         ],
                       ),
@@ -840,6 +916,89 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen> {
       ),
     ),
     ),
+    );
+  }
+
+  Widget _buildConnectionPill(
+    BuildContext context,
+    CoopCanvasSync sync, {
+    required bool isWide,
+  }) {
+    final partnerName =
+        sync.partnerNickname ?? _resolvedPartnerNickname ?? 'Partner';
+    final status = sync.status;
+    final partnerHere = sync.partnerPresent;
+
+    final Color dotColor;
+    final String label;
+    final bool canReconnect;
+
+    switch (status) {
+      case CanvasConnectionStatus.connected:
+        canReconnect = false;
+        if (partnerHere) {
+          dotColor = const Color(0xFF34C77B);
+          label = isWide ? '$partnerName • Canlı' : '$partnerName';
+        } else {
+          dotColor = const Color(0xFF8AB4B0);
+          label = isWide ? '$partnerName bekleniyor' : 'Çevrimiçi';
+        }
+      case CanvasConnectionStatus.connecting:
+        canReconnect = false;
+        dotColor = const Color(0xFFF5B041);
+        label = 'Bağlanıyor';
+      case CanvasConnectionStatus.reconnecting:
+        canReconnect = true;
+        dotColor = const Color(0xFFE67E22);
+        label = 'Yeniden...';
+      case CanvasConnectionStatus.offline:
+        canReconnect = true;
+        dotColor = const Color(0xFFE74C3C);
+        label = 'Koptu ↻';
+    }
+
+    final pill = Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+      decoration: BoxDecoration(
+        color: dotColor.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: dotColor.withValues(alpha: 0.35), width: 1),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 7,
+            height: 7,
+            decoration: BoxDecoration(
+              color: dotColor,
+              shape: BoxShape.circle,
+              boxShadow: status == CanvasConnectionStatus.connected && partnerHere
+                  ? [BoxShadow(color: dotColor.withValues(alpha: 0.6), blurRadius: 5)]
+                  : null,
+            ),
+          ),
+          const SizedBox(width: 5),
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: 10.5,
+              fontWeight: FontWeight.w700,
+              color: PokiColors.textOf(context).withValues(alpha: 0.85),
+            ),
+          ),
+        ],
+      ),
+    );
+
+    if (!canReconnect) return pill;
+    return Tooltip(
+      message: 'Yeniden bağlanmak için dokun',
+      child: InkWell(
+        onTap: () => sync.reconnectNow(),
+        borderRadius: BorderRadius.circular(10),
+        child: pill,
+      ),
     );
   }
 }

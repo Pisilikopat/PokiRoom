@@ -58,7 +58,7 @@ class _GamesHubScreenState extends State<GamesHubScreen> {
         final u2 = roomRes['user2_id'] as String?;
         final ids = [u1, u2].whereType<String>().toList();
         if (ids.isNotEmpty) {
-          final usersRes = await client.from('poki_users').select('id, nickname').inFilter('id', ids);
+          final usersRes = await client.from('users').select('id, nickname').inFilter('id', ids);
           for (final u in usersRes) {
             final uid = u['id'] as String;
             final nick = (u['nickname'] as String?)?.trim();
@@ -103,6 +103,8 @@ class _GamesHubScreenState extends State<GamesHubScreen> {
         builder: (_) => PokiCanvasScreen(
           roomId: widget.roomId,
           isCoop: true,
+          myNickname: _myNick,
+          partnerNickname: _partnerNick ?? invite.hostNickname,
         ),
       ),
     );
@@ -114,19 +116,29 @@ class _GamesHubScreenState extends State<GamesHubScreen> {
         builder: (_) => PokiCanvasScreen(
           roomId: widget.roomId,
           isCoop: false,
+          myNickname: _myNick,
+          partnerNickname: _partnerNick,
         ),
       ),
     );
   }
 
-  void _openCoopCanvas() {
-    final nick = Supabase.instance.client.auth.currentUser?.userMetadata?['nickname'] as String? ?? 'Partnerin';
-    GameLobbyService.instance.sendCanvasInvite(nick);
+  void _openCoopCanvas({bool sendInvite = true}) {
+    final nick = _myNick ??
+        (Supabase.instance.client.auth.currentUser?.userMetadata?['nickname'] as String?) ??
+        'Partnerin';
+    if (sendInvite) {
+      GameLobbyService.instance.sendCanvasInvite(nick);
+    } else {
+      GameLobbyService.instance.clearCanvasInvite();
+    }
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => PokiCanvasScreen(
           roomId: widget.roomId,
           isCoop: true,
+          myNickname: _myNick,
+          partnerNickname: _partnerNick,
         ),
       ),
     );
@@ -241,7 +253,7 @@ class _GamesHubScreenState extends State<GamesHubScreen> {
                 if (isCanvasRunning) ...[
                   _ActiveCanvasLiveCard(
                     partnerNickname: GameLobbyService.instance.canvasPartnerNickname,
-                    onJoin: _openCoopCanvas,
+                    onJoin: () => _openCoopCanvas(sendInvite: false),
                   ),
                   const SizedBox(height: 12),
                 ] else if (activeCanvas != null) ...[
@@ -358,7 +370,7 @@ class _GamesHubScreenState extends State<GamesHubScreen> {
                       : 'Partnerinle aynı anda, canlı ve eş zamanlı resim çiz. Fırçalar, renkler ve pati damgaları!',
                   buttonLabel: isCanvasRunning ? 'Tuvale Geri Dön 🐾' : 'Birlikte Çiz',
                   color: const Color(0xFFE88A9A).withOpacity(0.25),
-                  onTap: _openCoopCanvas,
+                  onTap: () => _openCoopCanvas(sendInvite: !isCanvasRunning),
                 ),
 
                 const SizedBox(height: 14),

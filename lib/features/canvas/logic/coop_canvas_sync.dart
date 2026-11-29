@@ -1,25 +1,56 @@
 // lib/features/canvas/logic/coop_canvas_sync.dart
 import 'dart:async';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../models/drawing_stroke.dart';
 import 'canvas_controller.dart';
 
-class CoopCanvasSync {
+enum CanvasConnectionStatus {
+  connecting,
+  connected,
+  reconnecting,
+  offline,
+}
+
+class CoopCanvasSync extends ChangeNotifier {
   CoopCanvasSync({
     required this.roomId,
     required this.controller,
-  });
+    SupabaseClient? client,
+  }) : _db = client ?? Supabase.instance.client;
 
   final String roomId;
   final CanvasController controller;
+  final SupabaseClient _db;
 
-  final SupabaseClient _db = Supabase.instance.client;
+  static const Duration _chunkInterval = Duration(milliseconds: 35);
+  static const Duration _cursorInterval = Duration(milliseconds: 50);
+  static const int _syncChunkSize = 8;
+  static const List<int> _backoffSeconds = [2, 4, 8, 15];
+
   RealtimeChannel? _channel;
+  bool _disposed = false;
+  bool _subscribed = false;
 
-  // Çizim noktalarını paketleyip göndermek için throttle mekanizması (~35ms = ~30 fps ağ akışı)
+  CanvasConnectionStatus _status = CanvasConnectionStatus.connecting;
+  CanvasConnectionStatus get status => _status;
+
+  bool _partnerPresent = false;
+  bool get partnerPresent => _partnerPresent;
+
+  String? _partnerNickname;
+  String? get partnerNickname => _partnerNickname;
+
+  bool _dbAvailable = true;
+  bool get dbPersistenceActive => _dbAvailable;
+
+  // Ağ yeniden bağlanma geri çekilmesi
+  int _reconnectAttempt = 0;
+  Timer? _reconnectTimer;
+  int _channelNonce = 0;
+
+  // Çizim noktalarını paketleyip göndermek için throttle (~35ms)
   Timer? _chunkTimer;
   final List<DrawingPoint> _pendingChunkPoints = [];
   String? _pendingChunkStrokeId;
@@ -28,190 +59,498 @@ class CoopCanvasSync {
   Timer? _cursorTimer;
   Offset? _pendingCursorPos;
 
-  static dynamic _extract(Map<String, dynamic> payload, String key) {
+  // Çevrimdışı / hata durumunda bekleyen DB işlemleri
+  final Map<String, DrawingStroke> _pendingDbUpserts = {};
+  final Set<String> _pendingDbDeletes = {};
+  final Set<String> _locallyDeletedIds = {};
+  bool _pendingClear = false;
+  bool _syncingDb = false;
+
+  // Parçalı Broadcast sync takibi
+  final Set<String> _handledSyncRequests = {};
+
+  static Map<String, dynamic> _unwrap(Map<String, dynamic> payload) {
     final nested = payload['payload'];
     if (nested is Map) {
-      final val = nested[key];
-      if (val != null) return val;
+      return nested.cast<String, dynamic>();
     }
-    return payload[key];
+    return payload;
   }
 
   Future<void> init() async {
-    final channelName = 'room:$roomId:canvas';
-    _channel = _db.channel(channelName);
+    if (_disposed) return;
+    _setStatus(CanvasConnectionStatus.connecting);
+    unawaited(_hydrateFromDb());
+    _connectChannel();
+  }
 
-    _channel!
-      .onBroadcast(event: 'stroke_start', callback: (payload) {
-        try {
-          final rawMap = _extract(payload, 'stroke');
-          final map = (rawMap is Map) ? rawMap.cast<String, dynamic>() : null;
-          if (map != null) {
-            final stroke = DrawingStroke.fromMap(map);
-            if (stroke.authorId != controller.myId) {
-              controller.onPartnerStrokeStart(stroke);
-            }
-          }
-        } catch (e) {
-          debugPrint('[CanvasSync] stroke_start error: $e');
-        }
-      })
-      .onBroadcast(event: 'stroke_chunk', callback: (payload) {
-        try {
-          final strokeId = _extract(payload, 'id') as String?;
-          final pointsList = (_extract(payload, 'points') as List?) ?? [];
-          if (strokeId != null && pointsList.isNotEmpty) {
-            final points = pointsList
-                .map((p) => DrawingPoint.fromMap((p as Map).cast<String, dynamic>()))
-                .toList();
-            controller.onPartnerStrokeChunk(strokeId, points);
-          }
-        } catch (e) {
-          debugPrint('[CanvasSync] stroke_chunk error: $e');
-        }
-      })
-      .onBroadcast(event: 'stroke_end', callback: (payload) {
-        try {
-          final rawMap = _extract(payload, 'stroke');
-          final map = (rawMap is Map) ? rawMap.cast<String, dynamic>() : null;
-          if (map != null) {
-            final stroke = DrawingStroke.fromMap(map);
-            if (stroke.authorId != controller.myId) {
-              controller.onPartnerStrokeEnd(stroke);
-            }
-          }
-        } catch (e) {
-          debugPrint('[CanvasSync] stroke_end error: $e');
-        }
-      })
-      .onBroadcast(event: 'stroke_undo', callback: (payload) {
-        try {
-          final strokeId = _extract(payload, 'strokeId') as String?;
-          if (strokeId != null) {
-            controller.onPartnerUndo(strokeId);
-          }
-        } catch (e) {
-          debugPrint('[CanvasSync] stroke_undo error: $e');
-        }
-      })
-      .onBroadcast(event: 'stroke_delete', callback: (payload) {
-        try {
-          final strokeId = _extract(payload, 'strokeId') as String?;
-          if (strokeId != null) {
-            controller.deleteStrokeById(strokeId);
-          }
-        } catch (e) {
-          debugPrint('[CanvasSync] stroke_delete error: $e');
-        }
-      })
-      .onBroadcast(event: 'canvas_clear', callback: (payload) {
-        try {
-          controller.onPartnerClear();
-        } catch (e) {
-          debugPrint('[CanvasSync] canvas_clear error: $e');
-        }
-      })
-      .onBroadcast(event: 'sync_request', callback: (payload) {
-        try {
-          final fromId = _extract(payload, 'fromId') as String?;
-          if (fromId != null && fromId != controller.myId && controller.strokes.isNotEmpty) {
-            sendSyncResponse(fromId);
-          }
-        } catch (e) {
-          debugPrint('[CanvasSync] sync_request error: $e');
-        }
-      })
-      .onBroadcast(event: 'sync_response', callback: (payload) {
-        try {
-          final targetId = _extract(payload, 'targetId') as String?;
-          if (targetId == controller.myId) {
-            final list = (_extract(payload, 'strokes') as List?) ?? [];
-            final strokes = list
-                .map((s) => DrawingStroke.fromMap((s as Map).cast<String, dynamic>()))
-                .toList();
-            if (strokes.isNotEmpty) {
-              controller.loadInitialStrokes(strokes);
-            }
-          }
-        } catch (e) {
-          debugPrint('[CanvasSync] sync_response error: $e');
-        }
-      })
-      .onBroadcast(event: 'cursor', callback: (payload) {
-        try {
-          final authorId = _extract(payload, 'authorId') as String?;
-          if (authorId != controller.myId) {
-            final x = (_extract(payload, 'x') as num).toDouble();
-            final y = (_extract(payload, 'y') as num).toDouble();
-            final nick = _extract(payload, 'nick') as String? ?? 'Partner';
-            final colorInt = (_extract(payload, 'color') as num?)?.toInt() ?? 0xFFE88A9A;
-            controller.onPartnerCursor(Offset(x, y), nick, Color(colorInt));
-          }
-        } catch (e) {
-          debugPrint('[CanvasSync] cursor error: $e');
-        }
-      })
-      .subscribe((status, error) {
+  Future<void> reconnectNow() async {
+    if (_disposed) return;
+    _reconnectTimer?.cancel();
+    _reconnectAttempt = 0;
+    _setStatus(CanvasConnectionStatus.reconnecting);
+    _teardownChannel();
+    _connectChannel();
+  }
+
+  Future<void> _trackPresence(RealtimeChannel ch) async {
+    try {
+      await ch.track({
+        'nick': controller.myNickname,
+        'at': DateTime.now().millisecondsSinceEpoch,
+      });
+    } catch (_) {}
+  }
+
+  void updatePresenceNickname() {
+    final ch = _channel;
+    if (_disposed || !_subscribed || ch == null) return;
+    unawaited(_trackPresence(ch));
+  }
+
+  void _connectChannel() {
+    if (_disposed) return;
+    _teardownChannel();
+
+    final channelName = 'room:$roomId:canvas';
+    final channel = _db.channel(
+      channelName,
+      opts: RealtimeChannelConfig(key: controller.myId),
+    );
+    final nonce = ++_channelNonce;
+    _subscribed = false;
+
+    channel
+      ..onPresenceSync((_) => _syncPresence())
+      ..onBroadcast(event: 'stroke_start', callback: _onRemoteStrokeStart)
+      ..onBroadcast(event: 'stroke_chunk', callback: _onRemoteStrokeChunk)
+      ..onBroadcast(event: 'stroke_cancel', callback: _onRemoteStrokeCancel)
+      ..onBroadcast(event: 'stroke_end', callback: _onRemoteStrokeEnd)
+      ..onBroadcast(event: 'stroke_undo', callback: _onRemoteUndo)
+      ..onBroadcast(event: 'stroke_redo', callback: _onRemoteRedo)
+      ..onBroadcast(event: 'stroke_delete', callback: _onRemoteDelete)
+      ..onBroadcast(event: 'canvas_clear', callback: _onRemoteClear)
+      ..onBroadcast(event: 'paper_style', callback: _onRemotePaperStyle)
+      ..onBroadcast(event: 'sync_request', callback: _onSyncRequest)
+      ..onBroadcast(event: 'sync_response', callback: _onSyncResponseLegacy)
+      ..onBroadcast(event: 'sync_response_chunk', callback: _onSyncResponseChunk)
+      ..onBroadcast(event: 'cursor', callback: _onRemoteCursor)
+      ..onBroadcast(event: 'cursor_hide', callback: _onRemoteCursorHide)
+      ..subscribe((status, error) {
+        if (_disposed || nonce != _channelNonce) return;
+
         if (status == RealtimeSubscribeStatus.subscribed) {
-          // Odaya girer girmez partnerden güncel tuvali iste
-          _sendSyncRequest();
-          // Eğer 1.5 sn sonra hala çizgiler boşsa tekrar dene (rejoin garantisi)
-          Timer(const Duration(milliseconds: 1500), () {
-            if (controller.strokes.isEmpty) {
-              _sendSyncRequest();
-            }
-          });
+          _subscribed = true;
+          _reconnectAttempt = 0;
+          _reconnectTimer?.cancel();
+          _setStatus(CanvasConnectionStatus.connected);
+
+          unawaited(_trackPresence(channel));
+          unawaited(_onChannelSubscribed());
+        } else if (status == RealtimeSubscribeStatus.channelError ||
+            status == RealtimeSubscribeStatus.timedOut) {
+          _subscribed = false;
+          _partnerPresent = false;
+          _setStatus(CanvasConnectionStatus.reconnecting);
+          _scheduleReconnect();
+        } else if (status == RealtimeSubscribeStatus.closed) {
+          _subscribed = false;
+          _partnerPresent = false;
+          if (!_disposed) {
+            _setStatus(CanvasConnectionStatus.offline);
+            _scheduleReconnect();
+          }
         }
       });
+
+    _channel = channel;
   }
+
+  Future<void> _onChannelSubscribed() async {
+    await _flushPendingDbOps();
+    await _hydrateFromDb();
+    _sendSyncRequest();
+  }
+
+  void _scheduleReconnect() {
+    if (_disposed) return;
+    if (_reconnectTimer?.isActive ?? false) return;
+
+    final idx = _reconnectAttempt.clamp(0, _backoffSeconds.length - 1);
+    final delaySec = _backoffSeconds[idx];
+    _reconnectAttempt++;
+
+    _reconnectTimer = Timer(Duration(seconds: delaySec), () {
+      if (_disposed) return;
+      _setStatus(CanvasConnectionStatus.reconnecting);
+      _connectChannel();
+    });
+  }
+
+  Future<void> _untrackAndRemove(RealtimeChannel ch) async {
+    try {
+      await ch.untrack();
+    } catch (_) {}
+    try {
+      await _db.removeChannel(ch);
+    } catch (_) {}
+  }
+
+  void _teardownChannel() {
+    _subscribed = false;
+    final ch = _channel;
+    _channel = null;
+    if (ch != null) {
+      unawaited(_untrackAndRemove(ch));
+    }
+  }
+
+  void _setStatus(CanvasConnectionStatus next) {
+    if (_disposed || _status == next) return;
+    _status = next;
+    notifyListeners();
+  }
+
+  void _syncPresence() {
+    if (_disposed || _channel == null) return;
+    var present = false;
+    String? nick;
+
+    for (final state in _channel!.presenceState()) {
+      if (state.key == controller.myId || state.presences.isEmpty) continue;
+      present = true;
+      for (final p in state.presences) {
+        final rawNick = (p.payload['nick'] as String?)?.trim();
+        if (rawNick != null && rawNick.isNotEmpty) {
+          nick = rawNick;
+        }
+      }
+    }
+
+    if (_partnerPresent != present || (nick != null && nick != _partnerNickname)) {
+      _partnerPresent = present;
+      if (nick != null) {
+        _partnerNickname = nick;
+      } else if (!present) {
+        controller.clearPartnerCursor();
+      }
+      notifyListeners();
+    }
+  }
+
+  // ───────────────────────── Broadcast Yardımcıları ─────────────────────────
+
+  void _broadcast(String event, Map<String, dynamic> payload) {
+    final ch = _channel;
+    if (_disposed || ch == null) return;
+    unawaited(_sendQuietly(ch, event, payload));
+  }
+
+  Future<void> _sendQuietly(
+    RealtimeChannel ch,
+    String event,
+    Map<String, dynamic> payload,
+  ) async {
+    try {
+      await ch.sendBroadcastMessage(
+        event: event,
+        payload: {
+          ...payload,
+          'from': controller.myId,
+        },
+      );
+    } catch (e) {
+      debugPrint('[CanvasSync] broadcast $event error: $e');
+    }
+  }
+
+  bool _isFromSelf(Map<String, dynamic> data) => data['from'] == controller.myId;
+
+  void _onRemoteStrokeStart(Map<String, dynamic> raw) {
+    try {
+      final data = _unwrap(raw);
+      if (_isFromSelf(data)) return;
+      final rawMap = data['stroke'];
+      if (rawMap is! Map) return;
+      final stroke = DrawingStroke.fromMap(rawMap.cast<String, dynamic>());
+      if (stroke.authorId != controller.myId) {
+        controller.onPartnerStrokeStart(stroke);
+      }
+    } catch (e) {
+      debugPrint('[CanvasSync] stroke_start error: $e');
+    }
+  }
+
+  void _onRemoteStrokeChunk(Map<String, dynamic> raw) {
+    try {
+      final data = _unwrap(raw);
+      if (_isFromSelf(data)) return;
+      final strokeId = data['id'] as String?;
+      final points = DrawingPoint.decodeList(data['points']);
+      if (strokeId != null && points.isNotEmpty) {
+        controller.onPartnerStrokeChunk(strokeId, points);
+      }
+    } catch (e) {
+      debugPrint('[CanvasSync] stroke_chunk error: $e');
+    }
+  }
+
+  void _onRemoteStrokeCancel(Map<String, dynamic> raw) {
+    try {
+      final data = _unwrap(raw);
+      if (_isFromSelf(data)) return;
+      final strokeId = data['strokeId'] as String?;
+      if (strokeId != null) {
+        controller.onPartnerStrokeCancel(strokeId);
+      }
+    } catch (e) {
+      debugPrint('[CanvasSync] stroke_cancel error: $e');
+    }
+  }
+
+  void _onRemoteStrokeEnd(Map<String, dynamic> raw) {
+    try {
+      final data = _unwrap(raw);
+      if (_isFromSelf(data)) return;
+      final rawMap = data['stroke'];
+      if (rawMap is! Map) return;
+      final stroke = DrawingStroke.fromMap(rawMap.cast<String, dynamic>());
+      if (stroke.authorId != controller.myId) {
+        _locallyDeletedIds.remove(stroke.id);
+        controller.onPartnerStrokeEnd(stroke);
+      }
+    } catch (e) {
+      debugPrint('[CanvasSync] stroke_end error: $e');
+    }
+  }
+
+  void _onRemoteUndo(Map<String, dynamic> raw) {
+    try {
+      final data = _unwrap(raw);
+      if (_isFromSelf(data)) return;
+      final strokeId = data['strokeId'] as String?;
+      if (strokeId != null) {
+        controller.onPartnerUndo(strokeId);
+      }
+    } catch (e) {
+      debugPrint('[CanvasSync] stroke_undo error: $e');
+    }
+  }
+
+  void _onRemoteRedo(Map<String, dynamic> raw) {
+    try {
+      final data = _unwrap(raw);
+      if (_isFromSelf(data)) return;
+      final rawMap = data['stroke'];
+      if (rawMap is! Map) return;
+      final stroke = DrawingStroke.fromMap(rawMap.cast<String, dynamic>());
+      _locallyDeletedIds.remove(stroke.id);
+      controller.onPartnerRedo(stroke);
+    } catch (e) {
+      debugPrint('[CanvasSync] stroke_redo error: $e');
+    }
+  }
+
+  void _onRemoteDelete(Map<String, dynamic> raw) {
+    try {
+      final data = _unwrap(raw);
+      if (_isFromSelf(data)) return;
+      final strokeId = data['strokeId'] as String?;
+      if (strokeId != null) {
+        controller.removeStrokeById(strokeId);
+      }
+    } catch (e) {
+      debugPrint('[CanvasSync] stroke_delete error: $e');
+    }
+  }
+
+  void _onRemoteClear(Map<String, dynamic> raw) {
+    try {
+      final data = _unwrap(raw);
+      if (_isFromSelf(data)) return;
+      _pendingDbUpserts.clear();
+      _pendingDbDeletes.clear();
+      _locallyDeletedIds.clear();
+      controller.onPartnerClear();
+    } catch (e) {
+      debugPrint('[CanvasSync] canvas_clear error: $e');
+    }
+  }
+
+  void _onRemotePaperStyle(Map<String, dynamic> raw) {
+    try {
+      final data = _unwrap(raw);
+      if (_isFromSelf(data)) return;
+      final style = CanvasPaperStyleExt.fromName(data['style'] as String?);
+      controller.setPaperStyle(style);
+    } catch (e) {
+      debugPrint('[CanvasSync] paper_style error: $e');
+    }
+  }
+
+  void _onSyncRequest(Map<String, dynamic> raw) {
+    try {
+      final data = _unwrap(raw);
+      final fromId = data['fromId'] as String? ?? data['from'] as String?;
+      if (fromId == null || fromId == controller.myId) return;
+
+      final reqId = data['reqId'] as String?;
+      if (reqId != null) {
+        if (_handledSyncRequests.contains(reqId)) return;
+        _handledSyncRequests.add(reqId);
+        if (_handledSyncRequests.length > 30) {
+          _handledSyncRequests.remove(_handledSyncRequests.first);
+        }
+      }
+
+      // DB aktif değilse tüm çizgileri, aktifse yalnızca henüz DB'ye yazılmamış yerel/aktif çizgileri parçalı yolla
+      final toSend = _dbAvailable
+          ? _pendingDbUpserts.values.toList()
+          : controller.strokes;
+
+      if (toSend.isNotEmpty) {
+        sendChunkedSyncResponse(fromId, toSend);
+      }
+
+      // Partnerin aktif çizmekte olduğumuz yarım çizgisini de gönder
+      final current = controller.currentStroke;
+      if (current != null) {
+        _broadcast('stroke_start', {'stroke': current.toMap(compact: true)});
+      }
+    } catch (e) {
+      debugPrint('[CanvasSync] sync_request error: $e');
+    }
+  }
+
+  void _onSyncResponseLegacy(Map<String, dynamic> raw) {
+    try {
+      final data = _unwrap(raw);
+      final targetId = data['targetId'] as String?;
+      if (targetId != controller.myId) return;
+      final list = (data['strokes'] as List?) ?? [];
+      final strokes = list
+          .whereType<Map>()
+          .map((s) => DrawingStroke.fromMap(s.cast<String, dynamic>()))
+          .toList();
+      if (strokes.isNotEmpty) {
+        controller.mergeRemoteSync(
+          strokes: strokes,
+          deletedIds: _locallyDeletedIds,
+        );
+      }
+    } catch (e) {
+      debugPrint('[CanvasSync] sync_response error: $e');
+    }
+  }
+
+  void _onSyncResponseChunk(Map<String, dynamic> raw) {
+    try {
+      final data = _unwrap(raw);
+      final targetId = data['targetId'] as String?;
+      if (targetId != controller.myId) return;
+      final list = (data['strokes'] as List?) ?? [];
+      final strokes = list
+          .whereType<Map>()
+          .map((s) => DrawingStroke.fromMap(s.cast<String, dynamic>()))
+          .toList();
+      final style = CanvasPaperStyleExt.fromName(data['paperStyle'] as String?);
+      if (strokes.isNotEmpty) {
+        controller.mergeRemoteSync(
+          strokes: strokes,
+          deletedIds: _locallyDeletedIds,
+          remotePaperStyle: data['paperStyle'] != null ? style : null,
+        );
+      }
+    } catch (e) {
+      debugPrint('[CanvasSync] sync_response_chunk error: $e');
+    }
+  }
+
+  void _onRemoteCursor(Map<String, dynamic> raw) {
+    try {
+      final data = _unwrap(raw);
+      if (_isFromSelf(data)) return;
+      final authorId = data['authorId'] as String?;
+      if (authorId == controller.myId) return;
+      final x = (data['x'] as num).toDouble();
+      final y = (data['y'] as num).toDouble();
+      final nick = (data['nick'] as String?)?.trim();
+      final displayNick = (nick != null && nick.isNotEmpty)
+          ? nick
+          : (_partnerNickname ?? 'Partner');
+      final colorInt = (data['color'] as num?)?.toInt() ?? 0xFFE88A9A;
+      controller.onPartnerCursor(Offset(x, y), displayNick, Color(colorInt));
+    } catch (e) {
+      debugPrint('[CanvasSync] cursor error: $e');
+    }
+  }
+
+  void _onRemoteCursorHide(Map<String, dynamic> raw) {
+    try {
+      final data = _unwrap(raw);
+      if (_isFromSelf(data)) return;
+      controller.clearPartnerCursor();
+    } catch (_) {}
+  }
+
+  // ───────────────────────── Giden Senkron Çağrıları ─────────────────────────
 
   void _sendSyncRequest() {
-    _channel?.sendBroadcastMessage(
-      event: 'sync_request',
-      payload: {'fromId': controller.myId},
-    );
+    _broadcast('sync_request', {
+      'fromId': controller.myId,
+      'reqId': '${controller.myId}_${DateTime.now().millisecondsSinceEpoch}',
+    });
   }
 
-  void sendSyncResponse(String targetId) {
-    final strokesMap = controller.strokes.map((s) => s.toMap()).toList();
-    _channel?.sendBroadcastMessage(
-      event: 'sync_response',
-      payload: {
+  void sendChunkedSyncResponse(String targetId, List<DrawingStroke> strokes) {
+    if (strokes.isEmpty) return;
+    final totalBatches = (strokes.length / _syncChunkSize).ceil();
+    for (int i = 0; i < totalBatches; i++) {
+      final start = i * _syncChunkSize;
+      final end = (start + _syncChunkSize).clamp(0, strokes.length);
+      final slice = strokes.sublist(start, end);
+      _broadcast('sync_response_chunk', {
         'targetId': targetId,
-        'strokes': strokesMap,
-      },
-    );
+        'batchIndex': i,
+        'totalBatches': totalBatches,
+        'paperStyle': controller.paperStyle.name,
+        'strokes': slice.map((s) => s.toMap(compact: true)).toList(),
+      });
+    }
   }
 
   void sendStrokeStart(DrawingStroke stroke) {
-    _channel?.sendBroadcastMessage(
-      event: 'stroke_start',
-      payload: {'stroke': stroke.toMap()},
-    );
+    _broadcast('stroke_start', {'stroke': stroke.toMap(compact: true)});
   }
 
   void throttlePoint(String? strokeId, Offset point) {
-    if (strokeId == null) return;
+    if (strokeId == null || _disposed) return;
     _pendingChunkStrokeId = strokeId;
     _pendingChunkPoints.add(DrawingPoint(x: point.dx, y: point.dy));
 
     if (_chunkTimer == null || !_chunkTimer!.isActive) {
-      _chunkTimer = Timer(const Duration(milliseconds: 35), _flushChunk);
+      _chunkTimer = Timer(_chunkInterval, _flushChunk);
     }
   }
 
   void _flushChunk() {
+    if (_disposed) return;
     if (_pendingChunkStrokeId != null && _pendingChunkPoints.isNotEmpty) {
-      final pointsMap = _pendingChunkPoints.map((p) => p.toMap()).toList();
-      _channel?.sendBroadcastMessage(
-        event: 'stroke_chunk',
-        payload: {
-          'id': _pendingChunkStrokeId,
-          'points': pointsMap,
-        },
-      );
+      _broadcast('stroke_chunk', {
+        'id': _pendingChunkStrokeId,
+        'points': DrawingPoint.encodeList(_pendingChunkPoints, compact: true),
+      });
       _pendingChunkPoints.clear();
     }
+  }
+
+  void sendStrokeCancel(String strokeId) {
+    _chunkTimer?.cancel();
+    if (_pendingChunkStrokeId == strokeId) {
+      _pendingChunkPoints.clear();
+      _pendingChunkStrokeId = null;
+    }
+    _broadcast('stroke_cancel', {'strokeId': strokeId});
   }
 
   void sendStrokeEnd(DrawingStroke stroke) {
@@ -219,56 +558,258 @@ class CoopCanvasSync {
     _pendingChunkPoints.clear();
     _pendingChunkStrokeId = null;
 
-    _channel?.sendBroadcastMessage(
-      event: 'stroke_end',
-      payload: {'stroke': stroke.toMap()},
-    );
+    _locallyDeletedIds.remove(stroke.id);
+    _broadcast('stroke_end', {'stroke': stroke.toMap(compact: true)});
+    unawaited(_persistStrokeUpsert(stroke));
+  }
+
+  /// Boya kovası gibi tek seferde oluşan çizimler için çift paket atmadan tek yayında yollar.
+  void sendOneShotStroke(DrawingStroke stroke) {
+    _locallyDeletedIds.remove(stroke.id);
+    _broadcast('stroke_end', {'stroke': stroke.toMap(compact: true)});
+    unawaited(_persistStrokeUpsert(stroke));
   }
 
   void sendUndo(String strokeId) {
-    _channel?.sendBroadcastMessage(
-      event: 'stroke_undo',
-      payload: {'strokeId': strokeId},
-    );
+    _locallyDeletedIds.add(strokeId);
+    _pendingDbUpserts.remove(strokeId);
+    _broadcast('stroke_undo', {'strokeId': strokeId});
+    unawaited(_persistStrokeDeleted(strokeId, deleted: true));
+  }
+
+  void sendRedo(DrawingStroke stroke) {
+    _locallyDeletedIds.remove(stroke.id);
+    _pendingDbDeletes.remove(stroke.id);
+    _broadcast('stroke_redo', {'stroke': stroke.toMap(compact: true)});
+    unawaited(_persistStrokeUpsert(stroke));
   }
 
   void sendDeleteStroke(String strokeId) {
-    _channel?.sendBroadcastMessage(
-      event: 'stroke_delete',
-      payload: {'strokeId': strokeId},
-    );
+    _locallyDeletedIds.add(strokeId);
+    _pendingDbUpserts.remove(strokeId);
+    _broadcast('stroke_delete', {'strokeId': strokeId});
+    unawaited(_persistStrokeDeleted(strokeId, deleted: true));
   }
 
   void sendClear() {
-    _channel?.sendBroadcastMessage(
-      event: 'canvas_clear',
-      payload: {'authorId': controller.myId},
-    );
+    _chunkTimer?.cancel();
+    _pendingChunkPoints.clear();
+    _pendingChunkStrokeId = null;
+    _pendingDbUpserts.clear();
+    _pendingDbDeletes.clear();
+    _locallyDeletedIds.clear();
+
+    _broadcast('canvas_clear', {'authorId': controller.myId});
+    unawaited(_persistClear());
+  }
+
+  void sendPaperStyle(CanvasPaperStyle style) {
+    _broadcast('paper_style', {'style': style.name});
+    unawaited(_persistPaperStyle(style));
   }
 
   void throttleCursor(Offset worldPosition) {
+    if (_disposed) return;
     _pendingCursorPos = worldPosition;
     if (_cursorTimer == null || !_cursorTimer!.isActive) {
-      _cursorTimer = Timer(const Duration(milliseconds: 50), () {
-        if (_pendingCursorPos != null) {
-          _channel?.sendBroadcastMessage(
-            event: 'cursor',
-            payload: {
-              'authorId': controller.myId,
-              'nick': controller.myNickname,
-              'x': double.parse(_pendingCursorPos!.dx.toStringAsFixed(1)),
-              'y': double.parse(_pendingCursorPos!.dy.toStringAsFixed(1)),
-              'color': controller.selectedColor.toARGB32(),
-            },
-          );
-        }
+      _cursorTimer = Timer(_cursorInterval, () {
+        if (_disposed || _pendingCursorPos == null) return;
+        final pos = _pendingCursorPos!;
+        _pendingCursorPos = null;
+        _broadcast('cursor', {
+          'authorId': controller.myId,
+          'nick': controller.myNickname,
+          'x': double.parse(pos.dx.toStringAsFixed(1)),
+          'y': double.parse(pos.dy.toStringAsFixed(1)),
+          'color': controller.selectedColor.toARGB32(),
+        });
       });
     }
   }
 
+  void sendCursorHide() {
+    _cursorTimer?.cancel();
+    _pendingCursorPos = null;
+    _broadcast('cursor_hide', {'authorId': controller.myId});
+  }
+
+  // ───────────────────────── Veritabanı Kalıcılığı ─────────────────────────
+
+  bool _isMissingTableError(Object error) {
+    if (error is PostgrestException) {
+      final code = error.code ?? '';
+      final msg = error.message.toLowerCase();
+      return code == '42P01' ||
+          code == 'PGRST205' ||
+          msg.contains('room_canvas');
+    }
+    return false;
+  }
+
+  Future<void> _hydrateFromDb() async {
+    if (_disposed || !_dbAvailable || _syncingDb) return;
+    _syncingDb = true;
+    try {
+      final metaRow = await _db
+          .from('room_canvases')
+          .select('paper_style')
+          .eq('room_id', roomId)
+          .maybeSingle();
+
+      CanvasPaperStyle? remoteStyle;
+      if (metaRow != null) {
+        remoteStyle = CanvasPaperStyleExt.fromName(metaRow['paper_style'] as String?);
+      }
+
+      final rows = await _db
+          .from('room_canvas_strokes')
+          .select()
+          .eq('room_id', roomId)
+          .order('client_ts', ascending: true);
+
+      if (_disposed) return;
+
+      final loaded = <DrawingStroke>[];
+      final deletedIds = <String>{..._locallyDeletedIds};
+
+      for (final r in (rows as List)) {
+        final map = (r as Map).cast<String, dynamic>();
+        final isDeleted = (map['is_deleted'] as bool?) ?? false;
+        final strokeId = map['id'] as String? ?? '';
+        if (isDeleted) {
+          if (strokeId.isNotEmpty) deletedIds.add(strokeId);
+        } else if (strokeId.isNotEmpty && !_locallyDeletedIds.contains(strokeId)) {
+          loaded.add(DrawingStroke.fromDbRow(map));
+        }
+      }
+
+      controller.mergeRemoteSync(
+        strokes: loaded,
+        deletedIds: deletedIds,
+        remotePaperStyle: remoteStyle,
+      );
+    } catch (e) {
+      if (_isMissingTableError(e)) {
+        if (_dbAvailable) {
+          _dbAvailable = false;
+          notifyListeners();
+        }
+      } else {
+        debugPrint('[CanvasSync] hydrate DB error: $e');
+      }
+    } finally {
+      _syncingDb = false;
+    }
+  }
+
+  Future<void> _persistStrokeUpsert(DrawingStroke stroke) async {
+    if (_disposed || !_dbAvailable) return;
+    _pendingDbUpserts[stroke.id] = stroke;
+    try {
+      await _db
+          .from('room_canvas_strokes')
+          .upsert(stroke.toDbRow(roomId), onConflict: 'id');
+      _pendingDbUpserts.remove(stroke.id);
+    } catch (e) {
+      if (_isMissingTableError(e)) {
+        _dbAvailable = false;
+        _pendingDbUpserts.clear();
+        if (!_disposed) notifyListeners();
+      } else {
+        debugPrint('[CanvasSync] upsert stroke error: $e');
+      }
+    }
+  }
+
+  Future<void> _persistStrokeDeleted(String strokeId, {required bool deleted}) async {
+    if (_disposed || !_dbAvailable) return;
+    if (deleted) _pendingDbDeletes.add(strokeId);
+    try {
+      await _db
+          .from('room_canvas_strokes')
+          .update({
+            'is_deleted': deleted,
+            'updated_at': DateTime.now().toUtc().toIso8601String(),
+          })
+          .eq('id', strokeId)
+          .eq('room_id', roomId);
+      _pendingDbDeletes.remove(strokeId);
+    } catch (e) {
+      if (_isMissingTableError(e)) {
+        _dbAvailable = false;
+        _pendingDbDeletes.clear();
+        if (!_disposed) notifyListeners();
+      } else {
+        debugPrint('[CanvasSync] delete/undo stroke error: $e');
+      }
+    }
+  }
+
+  Future<void> _persistClear() async {
+    if (_disposed || !_dbAvailable) return;
+    _pendingClear = true;
+    try {
+      await _db.rpc('canvas_clear', params: {'p_room_id': roomId});
+      _pendingClear = false;
+    } catch (e) {
+      if (_isMissingTableError(e)) {
+        _dbAvailable = false;
+        _pendingClear = false;
+        if (!_disposed) notifyListeners();
+      } else {
+        // RPC henüz tanımlı değilse doğrudan silmeyi dene
+        try {
+          await _db.from('room_canvas_strokes').delete().eq('room_id', roomId);
+          _pendingClear = false;
+        } catch (_) {}
+      }
+    }
+  }
+
+  Future<void> _persistPaperStyle(CanvasPaperStyle style) async {
+    if (_disposed || !_dbAvailable) return;
+    try {
+      await _db.rpc('canvas_set_paper', params: {
+        'p_room_id': roomId,
+        'p_style': style.name,
+      });
+    } catch (e) {
+      if (_isMissingTableError(e)) {
+        _dbAvailable = false;
+        if (!_disposed) notifyListeners();
+      }
+    }
+  }
+
+  Future<void> _flushPendingDbOps() async {
+    if (_disposed || !_dbAvailable) return;
+
+    if (_pendingClear) {
+      await _persistClear();
+    }
+
+    if (_pendingDbUpserts.isNotEmpty) {
+      final toFlush = _pendingDbUpserts.values.toList();
+      for (final s in toFlush) {
+        await _persistStrokeUpsert(s);
+      }
+    }
+
+    if (_pendingDbDeletes.isNotEmpty) {
+      final toDelete = _pendingDbDeletes.toList();
+      for (final id in toDelete) {
+        await _persistStrokeDeleted(id, deleted: true);
+      }
+    }
+  }
+
+  @override
   void dispose() {
+    _disposed = true;
     _chunkTimer?.cancel();
     _cursorTimer?.cancel();
-    _channel?.unsubscribe();
+    _reconnectTimer?.cancel();
+    _teardownChannel();
+    super.dispose();
   }
 }

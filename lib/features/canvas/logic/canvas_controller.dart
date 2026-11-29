@@ -1,7 +1,7 @@
-import 'dart:typed_data';
 // lib/features/canvas/logic/canvas_controller.dart
+import 'dart:async';
 import 'dart:math' as math;
-import 'dart:ui';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 
 import '../models/drawing_stroke.dart';
@@ -21,15 +21,24 @@ class PartnerCursor {
 class CanvasController extends ChangeNotifier {
   CanvasController({
     required this.myId,
-    required this.myNickname,
+    required String myNickname,
     this.isCoop = false,
-  });
+  }) : _myNickname = myNickname;
 
   final String myId;
-  final String myNickname;
   final bool isCoop;
 
-  // Çizilmiş ve tamamlanmış çizgiler
+  String _myNickname;
+  String get myNickname => _myNickname;
+
+  void updateMyNickname(String nickname) {
+    final trimmed = nickname.trim();
+    if (trimmed.isEmpty || trimmed == _myNickname) return;
+    _myNickname = trimmed;
+    notifyListeners();
+  }
+
+  // Tamamlanmış çizgiler (deterministik z-order sırasıyla tutulur)
   final List<DrawingStroke> _strokes = [];
   // Geri / İleri alma yığını
   final List<DrawingStroke> _redoStack = [];
@@ -38,16 +47,17 @@ class CanvasController extends ChangeNotifier {
   DrawingStroke? _currentStroke;
   // Partnerin çizmekte olduğu aktif çizgiler: partnerId -> DrawingStroke
   final Map<String, DrawingStroke> _partnerActiveStrokes = {};
-  // Partnerin canlı imleci
+  // Partnerin canlı imleci ve otomatik gizleme zamanlayıcısı
   PartnerCursor? _partnerCursor;
+  Timer? _cursorExpiryTimer;
 
-  // Seçili araç ve fırça ayarları
+  // Monotonik saat & benzersiz ID üreticisi
+  int _lastTs = 0;
+  int _seq = 0;
+
+  // Seçili araç, kağıt ve fırça ayarları
   DrawingTool selectedTool = DrawingTool.pen;
-
-  void setTool(DrawingTool tool) {
-    selectedTool = tool;
-    notifyListeners();
-  }
+  CanvasPaperStyle paperStyle = CanvasPaperStyle.dots;
   Color selectedColor = const Color(0xFFE88A9A); // Poki Pembesi
   double strokeWidth = 4.0;
   double opacity = 1.0;
@@ -60,8 +70,35 @@ class CanvasController extends ChangeNotifier {
   Map<String, DrawingStroke> get partnerActiveStrokes => _partnerActiveStrokes;
   PartnerCursor? get partnerCursor => _partnerCursor;
 
-  bool get canUndo => _strokes.isNotEmpty;
+  bool get canUndo =>
+      _strokes.any((s) => !isCoop || s.authorId == myId);
   bool get canRedo => _redoStack.isNotEmpty;
+
+  void setTool(DrawingTool tool) {
+    if (selectedTool == tool) return;
+    selectedTool = tool;
+    notifyListeners();
+  }
+
+  void setPaperStyle(CanvasPaperStyle style) {
+    if (paperStyle == style) return;
+    paperStyle = style;
+    notifyListeners();
+  }
+
+  int _nextTimestampMs() {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _lastTs = math.max(now, _lastTs + 1);
+    return _lastTs;
+  }
+
+  String _nextStrokeId(int ts) => '${myId}_${ts}_${++_seq}';
+
+  void _insertSorted(DrawingStroke stroke) {
+    _strokes.removeWhere((s) => s.id == stroke.id);
+    _strokes.add(stroke);
+    _strokes.sort(DrawingStroke.compareOrder);
+  }
 
   /// Ekran piksel koordinatını (Screen), tuvalin dünya koordinatına (World) çevirir.
   Offset toWorld(Offset screenPoint) {
@@ -73,15 +110,16 @@ class CanvasController extends ChangeNotifier {
 
   void startStroke(Offset worldPoint) {
     _redoStack.clear();
-    final strokeId = '${myId}_${DateTime.now().microsecondsSinceEpoch}';
+    final ts = _nextTimestampMs();
     _currentStroke = DrawingStroke(
-      id: strokeId,
+      id: _nextStrokeId(ts),
       authorId: myId,
-      authorNickname: myNickname,
+      authorNickname: _myNickname,
       tool: selectedTool,
       color: selectedColor,
       strokeWidth: strokeWidth,
       opacity: opacity,
+      createdAtMs: ts,
       points: [DrawingPoint(x: worldPoint.dx, y: worldPoint.dy)],
     );
     notifyListeners();
@@ -100,19 +138,21 @@ class CanvasController extends ChangeNotifier {
   }
 
   DrawingStroke? endStroke() {
-    if (_currentStroke == null) return null;
-    final finished = _currentStroke!;
-    _strokes.add(finished);
+    final finished = _currentStroke;
+    if (finished == null) return null;
     _currentStroke = null;
+    _insertSorted(finished);
     notifyListeners();
     return finished;
   }
 
-  void cancelCurrentStroke() {
-    if (_currentStroke != null) {
-      _currentStroke = null;
-      notifyListeners();
-    }
+  /// Aktif çizgiyi iptal eder (ör. 2. parmak pinch başlayınca) ve iptal edilen çizgiyi döner.
+  DrawingStroke? cancelCurrentStroke() {
+    final cancelled = _currentStroke;
+    if (cancelled == null) return null;
+    _currentStroke = null;
+    notifyListeners();
+    return cancelled;
   }
 
   // --- Çizgi Silgisi (Dokunulan Çizgiyi Tamamen Silme) ---
@@ -159,17 +199,26 @@ class CanvasController extends ChangeNotifier {
 
   double _pointToSegmentDistanceSq(Offset p, Offset v, Offset w) {
     final l2 = (v.dx - w.dx) * (v.dx - w.dx) + (v.dy - w.dy) * (v.dy - w.dy);
-    if (l2 == 0) return (p.dx - v.dx) * (p.dx - v.dx) + (p.dy - v.dy) * (p.dy - v.dy);
-    final t = math.max(0.0, math.min(1.0, ((p.dx - v.dx) * (w.dx - v.dx) + (p.dy - v.dy) * (w.dy - v.dy)) / l2));
+    if (l2 == 0) {
+      return (p.dx - v.dx) * (p.dx - v.dx) + (p.dy - v.dy) * (p.dy - v.dy);
+    }
+    final t = math.max(
+      0.0,
+      math.min(1.0, ((p.dx - v.dx) * (w.dx - v.dx) + (p.dy - v.dy) * (w.dy - v.dy)) / l2),
+    );
     final projection = Offset(v.dx + t * (w.dx - v.dx), v.dy + t * (w.dy - v.dy));
     final dx = p.dx - projection.dx;
     final dy = p.dy - projection.dy;
     return dx * dx + dy * dy;
   }
 
-  void deleteStrokeById(String strokeId) {
+  void removeStrokeById(String strokeId) {
+    final beforeLen = _strokes.length;
     _strokes.removeWhere((s) => s.id == strokeId);
-    notifyListeners();
+    _partnerActiveStrokes.removeWhere((_, s) => s.id == strokeId);
+    if (_strokes.length != beforeLen) {
+      notifyListeners();
+    }
   }
 
   DrawingStroke? undo() {
@@ -185,15 +234,19 @@ class CanvasController extends ChangeNotifier {
   DrawingStroke? redo() {
     if (_redoStack.isEmpty) return null;
     final restored = _redoStack.removeLast();
-    _strokes.add(restored);
+    _insertSorted(restored);
     notifyListeners();
     return restored;
   }
 
   void clearCanvas() {
-    if (_strokes.isEmpty) return;
+    if (_strokes.isEmpty && _redoStack.isEmpty && _partnerActiveStrokes.isEmpty) {
+      return;
+    }
     _redoStack.clear();
     _strokes.clear();
+    _currentStroke = null;
+    _partnerActiveStrokes.clear();
     notifyListeners();
   }
 
@@ -205,6 +258,7 @@ class CanvasController extends ChangeNotifier {
   // --- Partner Eşitleme Metotları (Co-op) ---
 
   void onPartnerStrokeStart(DrawingStroke stroke) {
+    if (stroke.authorId == myId) return;
     _partnerActiveStrokes[stroke.authorId] = stroke;
     notifyListeners();
   }
@@ -219,26 +273,83 @@ class CanvasController extends ChangeNotifier {
     }
   }
 
-  void onPartnerStrokeEnd(DrawingStroke stroke) {
-    _partnerActiveStrokes.remove(stroke.authorId);
-    final existingIdx = _strokes.indexWhere((s) => s.id == stroke.id);
-    if (existingIdx >= 0) {
-      _strokes[existingIdx] = stroke;
-    } else {
-      _strokes.add(stroke);
+  void onPartnerStrokeCancel(String strokeId) {
+    var changed = false;
+    final toRemoveKeys = <String>[];
+    for (final entry in _partnerActiveStrokes.entries) {
+      if (entry.value.id == strokeId) {
+        toRemoveKeys.add(entry.key);
+      }
     }
+    for (final k in toRemoveKeys) {
+      _partnerActiveStrokes.remove(k);
+      changed = true;
+    }
+    final prevLen = _strokes.length;
+    _strokes.removeWhere((s) => s.id == strokeId);
+    if (_strokes.length != prevLen) changed = true;
+
+    if (changed) notifyListeners();
+  }
+
+  void applyRemoteStroke(DrawingStroke stroke) {
+    if (stroke.authorId == myId && _currentStroke?.id == stroke.id) return;
+    _partnerActiveStrokes.removeWhere((_, s) => s.id == stroke.id);
+    if (_partnerActiveStrokes[stroke.authorId]?.id == stroke.id) {
+      _partnerActiveStrokes.remove(stroke.authorId);
+    }
+    _insertSorted(stroke);
     notifyListeners();
   }
 
-  void onPartnerUndo(String strokeId) {
-    _strokes.removeWhere((s) => s.id == strokeId);
-    notifyListeners();
-  }
+  void onPartnerStrokeEnd(DrawingStroke stroke) => applyRemoteStroke(stroke);
+
+  void onPartnerRedo(DrawingStroke stroke) => applyRemoteStroke(stroke);
+
+  void onPartnerUndo(String strokeId) => removeStrokeById(strokeId);
 
   void onPartnerClear() {
+    _redoStack.clear();
     _strokes.clear();
     _partnerActiveStrokes.clear();
     notifyListeners();
+  }
+
+  /// Mevcut yerel çizimleri ezmeden gelen çizgileri birleştirir (Reconnect/DB sync güvenli).
+  void mergeRemoteSync({
+    required List<DrawingStroke> strokes,
+    Set<String> deletedIds = const {},
+    CanvasPaperStyle? remotePaperStyle,
+  }) {
+    var changed = false;
+
+    if (remotePaperStyle != null && remotePaperStyle != paperStyle) {
+      paperStyle = remotePaperStyle;
+      changed = true;
+    }
+
+    if (deletedIds.isNotEmpty) {
+      final before = _strokes.length;
+      _strokes.removeWhere((s) => deletedIds.contains(s.id));
+      _partnerActiveStrokes.removeWhere((_, s) => deletedIds.contains(s.id));
+      if (_strokes.length != before) changed = true;
+    }
+
+    final existingById = {for (final s in _strokes) s.id: s};
+    for (final incoming in strokes) {
+      if (incoming.id.isEmpty || deletedIds.contains(incoming.id)) continue;
+      final existing = existingById[incoming.id];
+      if (existing == null || incoming.points.length > existing.points.length) {
+        _strokes.removeWhere((s) => s.id == incoming.id);
+        _strokes.add(incoming);
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      _strokes.sort(DrawingStroke.compareOrder);
+      notifyListeners();
+    }
   }
 
   void onPartnerCursor(Offset worldPosition, String nickname, Color color) {
@@ -247,17 +358,21 @@ class CanvasController extends ChangeNotifier {
       nickname: nickname,
       color: color,
     );
+    _cursorExpiryTimer?.cancel();
+    _cursorExpiryTimer = Timer(const Duration(milliseconds: 2500), clearPartnerCursor);
     notifyListeners();
   }
 
   void clearPartnerCursor() {
+    _cursorExpiryTimer?.cancel();
+    _cursorExpiryTimer = null;
     if (_partnerCursor != null) {
       _partnerCursor = null;
       notifyListeners();
     }
   }
 
-  /// Boya Kovası (Bucket Tool) — Kapalı alanı BFS flood-fill ile pürüzsüz doldurur
+  /// Boya Kovası (Bucket Tool) — Kapalı alanı BFS flood-fill ile doldurur
   DrawingStroke? fillAt({
     required Offset worldPoint,
     required double paperWidth,
@@ -270,7 +385,7 @@ class CanvasController extends ChangeNotifier {
       return null;
     }
 
-    // Rasterizasyon için hafif grid çözünürlüğü (225 x 300)
+    // Rasterizasyon grid çözünürlüğü (225 x 300)
     const int gridW = 225;
     const int gridH = 300;
     final double scaleX = gridW / paperWidth;
@@ -387,18 +502,20 @@ class CanvasController extends ChangeNotifier {
 
     if (fillPoints.isEmpty) return null;
 
+    final ts = _nextTimestampMs();
     final fillStroke = DrawingStroke(
-      id: DateTime.now().microsecondsSinceEpoch.toString(),
+      id: _nextStrokeId(ts),
       authorId: myId,
-      authorNickname: myNickname,
+      authorNickname: _myNickname,
       tool: DrawingTool.bucket,
       color: selectedColor,
       strokeWidth: 1.0,
       opacity: opacity,
+      createdAtMs: ts,
       points: fillPoints,
     );
 
-    _strokes.add(fillStroke);
+    _insertSorted(fillStroke);
     _redoStack.clear();
     notifyListeners();
     return fillStroke;
@@ -450,8 +567,13 @@ class CanvasController extends ChangeNotifier {
   }
 
   void loadInitialStrokes(List<DrawingStroke> loadedStrokes) {
-    _strokes.clear();
-    _strokes.addAll(loadedStrokes);
-    notifyListeners();
+    mergeRemoteSync(strokes: loadedStrokes);
+  }
+
+  @override
+  void dispose() {
+    _cursorExpiryTimer?.cancel();
+    transformController.dispose();
+    super.dispose();
   }
 }

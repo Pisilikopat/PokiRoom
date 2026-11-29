@@ -1,6 +1,34 @@
 // lib/features/canvas/models/drawing_stroke.dart
-import 'dart:ui';
 import 'package:flutter/material.dart';
+
+enum CanvasPaperStyle {
+  dots,
+  grid,
+  plain,
+  night,
+}
+
+extension CanvasPaperStyleExt on CanvasPaperStyle {
+  String get label {
+    switch (this) {
+      case CanvasPaperStyle.dots:
+        return 'Noktalı';
+      case CanvasPaperStyle.grid:
+        return 'Kareli';
+      case CanvasPaperStyle.plain:
+        return 'Düz';
+      case CanvasPaperStyle.night:
+        return 'Gece';
+    }
+  }
+
+  static CanvasPaperStyle fromName(String? name) {
+    return CanvasPaperStyle.values.firstWhere(
+      (s) => s.name == name,
+      orElse: () => CanvasPaperStyle.dots,
+    );
+  }
+}
 
 enum DrawingTool {
   pen, // İnce tükenmez / kurşun kalem
@@ -82,9 +110,9 @@ class DrawingPoint {
   Offset get offset => Offset(x, y);
 
   Map<String, dynamic> toMap() => {
-        'x': double.parse(x.toStringAsFixed(1)),
-        'y': double.parse(y.toStringAsFixed(1)),
-        'p': double.parse(pressure.toStringAsFixed(2)),
+        'x': _round1(x),
+        'y': _round1(y),
+        if (pressure != 1.0) 'p': _round2(pressure),
       };
 
   factory DrawingPoint.fromMap(Map<String, dynamic> map) => DrawingPoint(
@@ -92,6 +120,41 @@ class DrawingPoint {
         y: (map['y'] as num).toDouble(),
         pressure: (map['p'] as num?)?.toDouble() ?? 1.0,
       );
+
+  /// Hem sıkıştırılmış düz [x0, y0, ...] dizisini hem eski [{x, y, p}] formatını çözer.
+  static List<DrawingPoint> decodeList(dynamic raw) {
+    if (raw is! List || raw.isEmpty) return [];
+    final first = raw.first;
+    if (first is num) {
+      final result = <DrawingPoint>[];
+      for (int i = 0; i + 1 < raw.length; i += 2) {
+        final x = (raw[i] as num).toDouble();
+        final y = (raw[i + 1] as num).toDouble();
+        result.add(DrawingPoint(x: x, y: y));
+      }
+      return result;
+    }
+    return raw
+        .whereType<Map>()
+        .map((m) => DrawingPoint.fromMap(m.cast<String, dynamic>()))
+        .toList();
+  }
+
+  /// Tüm basınçlar varsayılan (1.0) ise ağ boyutunu ~%70 küçülten düz dizi üretir.
+  static List<dynamic> encodeList(List<DrawingPoint> points, {bool compact = true}) {
+    if (compact && points.every((p) => p.pressure == 1.0)) {
+      final flat = <double>[];
+      for (final p in points) {
+        flat.add(_round1(p.x));
+        flat.add(_round1(p.y));
+      }
+      return flat;
+    }
+    return points.map((p) => p.toMap()).toList();
+  }
+
+  static double _round1(double v) => (v * 10).roundToDouble() / 10;
+  static double _round2(double v) => (v * 100).roundToDouble() / 100;
 }
 
 class DrawingStroke {
@@ -103,6 +166,7 @@ class DrawingStroke {
     required this.color,
     required this.strokeWidth,
     required this.opacity,
+    this.createdAtMs = 0,
     List<DrawingPoint>? points,
   }) : points = points ?? [];
 
@@ -113,12 +177,21 @@ class DrawingStroke {
   final Color color;
   final double strokeWidth;
   final double opacity;
+  final int createdAtMs;
   final List<DrawingPoint> points;
 
   bool get isEraser => tool == DrawingTool.eraser;
 
+  /// İki ekranda da aynı katman (z-order) sırasını garanti eden karşılaştırıcı.
+  static int compareOrder(DrawingStroke a, DrawingStroke b) {
+    final tsCmp = a.createdAtMs.compareTo(b.createdAtMs);
+    if (tsCmp != 0) return tsCmp;
+    return a.id.compareTo(b.id);
+  }
+
   DrawingStroke copyWith({
     List<DrawingPoint>? points,
+    int? createdAtMs,
   }) {
     return DrawingStroke(
       id: id,
@@ -128,11 +201,12 @@ class DrawingStroke {
       color: color,
       strokeWidth: strokeWidth,
       opacity: opacity,
+      createdAtMs: createdAtMs ?? this.createdAtMs,
       points: points ?? List.from(this.points),
     );
   }
 
-  Map<String, dynamic> toMap() => {
+  Map<String, dynamic> toMap({bool compact = true}) => {
         'id': id,
         'authorId': authorId,
         'authorNickname': authorNickname,
@@ -140,7 +214,23 @@ class DrawingStroke {
         'color': color.toARGB32(),
         'strokeWidth': strokeWidth,
         'opacity': opacity,
-        'points': points.map((p) => p.toMap()).toList(),
+        'ts': createdAtMs,
+        'points': DrawingPoint.encodeList(points, compact: compact),
+      };
+
+  Map<String, dynamic> toDbRow(String roomId) => {
+        'id': id,
+        'room_id': roomId,
+        'author_id': authorId,
+        'author_nickname': authorNickname,
+        'tool': tool.name,
+        'color': color.toARGB32(),
+        'stroke_width': strokeWidth,
+        'opacity': opacity,
+        'points': DrawingPoint.encodeList(points, compact: true),
+        'client_ts': createdAtMs,
+        'is_deleted': false,
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
       };
 
   factory DrawingStroke.fromMap(Map<String, dynamic> map) {
@@ -150,11 +240,7 @@ class DrawingStroke {
       orElse: () => DrawingTool.brush,
     );
 
-    final pointsList = (map['points'] as List?) ?? [];
-    final points = pointsList
-        .map((p) => DrawingPoint.fromMap((p as Map).cast<String, dynamic>()))
-        .toList();
-
+    final points = DrawingPoint.decodeList(map['points']);
     final colorVal = (map['color'] as num?)?.toInt() ?? 0xFF4A403A;
 
     return DrawingStroke(
@@ -165,7 +251,28 @@ class DrawingStroke {
       color: Color(colorVal),
       strokeWidth: (map['strokeWidth'] as num?)?.toDouble() ?? 4.0,
       opacity: (map['opacity'] as num?)?.toDouble() ?? 1.0,
+      createdAtMs: (map['ts'] as num?)?.toInt() ?? 0,
       points: points,
+    );
+  }
+
+  factory DrawingStroke.fromDbRow(Map<String, dynamic> row) {
+    final toolStr = row['tool'] as String? ?? 'brush';
+    final tool = DrawingTool.values.firstWhere(
+      (t) => t.name == toolStr,
+      orElse: () => DrawingTool.brush,
+    );
+
+    return DrawingStroke(
+      id: row['id'] as String? ?? '',
+      authorId: row['author_id'] as String? ?? '',
+      authorNickname: row['author_nickname'] as String? ?? 'Partner',
+      tool: tool,
+      color: Color((row['color'] as num?)?.toInt() ?? 0xFF4A403A),
+      strokeWidth: (row['stroke_width'] as num?)?.toDouble() ?? 4.0,
+      opacity: (row['opacity'] as num?)?.toDouble() ?? 1.0,
+      createdAtMs: (row['client_ts'] as num?)?.toInt() ?? 0,
+      points: DrawingPoint.decodeList(row['points']),
     );
   }
 }
