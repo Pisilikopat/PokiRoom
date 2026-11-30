@@ -4,6 +4,9 @@ import 'package:poki_room/features/canvas/logic/canvas_controller.dart';
 import 'package:poki_room/features/canvas/models/drawing_stroke.dart';
 import 'package:poki_room/features/canvas/widgets/collapsible_toolbar.dart';
 import 'package:poki_room/features/canvas/widgets/poki_canvas_painter.dart';
+import 'package:poki_room/features/workshop/doodle_controller.dart';
+import 'package:poki_room/features/workshop/widgets/doodle_toolbar.dart';
+import 'package:poki_room/shared/widgets/poki_color_picker.dart';
 
 void main() {
   group('DrawingStroke & DrawingPoint', () {
@@ -574,6 +577,107 @@ void main() {
         worldPoint: const Offset(2100, 500),
       );
       expect(fillStroke, isNotNull);
+    });
+  });
+
+  group('PokiColorPicker & all-palette integration', () {
+    setUp(() {
+      PokiColorPickerHistory.clear();
+    });
+
+    test('PokiColorPickerHistory records unique custom colors and merges presets', () {
+      const preset = Color(0xFFE88A9A);
+      const custom1 = Color(0xFF12AB34);
+      const custom2 = Color(0xFFFE9810);
+
+      PokiColorPickerHistory.record(preset, excludePresets: [preset]);
+      expect(PokiColorPickerHistory.colors, isEmpty);
+
+      PokiColorPickerHistory.record(custom1, excludePresets: [preset]);
+      PokiColorPickerHistory.record(custom2, excludePresets: [preset]);
+      PokiColorPickerHistory.record(custom1, excludePresets: [preset]);
+
+      expect(PokiColorPickerHistory.colors, [custom1, custom2]);
+
+      final merged = PokiColorPickerHistory.mergedPalette(
+        presets: const [preset],
+        activeColor: const Color(0xFF556677),
+      );
+      expect(
+        merged,
+        [const Color(0xFF556677), custom1, custom2, preset],
+      );
+    });
+
+    testWidgets('CollapsibleToolbar opens full-spectrum picker and selects custom hex color', (tester) async {
+      Color selectedColor = CollapsibleToolbar.palette.first;
+      bool expanded = true;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (_, setState) => Align(
+                alignment: Alignment.bottomCenter,
+                child: CollapsibleToolbar(
+                  isExpanded: expanded,
+                  selectedTool: DrawingTool.pen,
+                  selectedColor: selectedColor,
+                  strokeWidth: 4,
+                  opacity: 1,
+                  paperStyle: CanvasPaperStyle.dots,
+                  onToggleExpanded: (v) => setState(() => expanded = v),
+                  onToolSelected: (_) {},
+                  onColorSelected: (c) => setState(() => selectedColor = c),
+                  onWidthChanged: (_) {},
+                  onOpacityChanged: (_) {},
+                  onPaperStyleChanged: (_) {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.byType(PokiColorPickerButton));
+      await tester.pumpAndSettle();
+      expect(find.text('Renk Seçici'), findsOneWidget);
+
+      await tester.enterText(find.byType(TextField), '#11AA99');
+      await tester.pump();
+      await tester.tap(find.text('Seç 🎨'));
+      await tester.pumpAndSettle();
+
+      expect(selectedColor, const Color(0xFF11AA99));
+      expect(PokiColorPickerHistory.colors, contains(const Color(0xFF11AA99)));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('DoodleToolbar opens color picker and applies custom color to controller', (tester) async {
+      final controller = DoodleController(ownerId: 'u1');
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: DoodleToolbar(controller: controller),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.byType(PokiColorPickerButton));
+      await tester.pumpAndSettle();
+      expect(find.text('Renk Seçici'), findsOneWidget);
+
+      await tester.enterText(find.byType(TextField), '#FF5500');
+      await tester.pump();
+      await tester.tap(find.text('Seç 🎨'));
+      await tester.pumpAndSettle();
+
+      expect(controller.color, const Color(0xFFFF5500));
+      expect(tester.takeException(), isNull);
     });
   });
 }

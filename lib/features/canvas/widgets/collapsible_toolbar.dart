@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../../core/theme/poki_theme.dart';
+import '../../../shared/widgets/poki_color_picker.dart';
 import '../models/drawing_stroke.dart';
 
 class CollapsibleToolbar extends StatefulWidget {
@@ -122,6 +123,69 @@ class _CollapsibleToolbarState extends State<CollapsibleToolbar> {
       case CanvasPaperStyle.night:
         return '🌙';
     }
+  }
+
+  Future<void> _openColorPicker() async {
+    HapticFeedback.selectionClick();
+    final picked = await showPokiColorPicker(
+      context,
+      initialColor: widget.selectedColor,
+      presetColors: CollapsibleToolbar.palette,
+    );
+    if (!mounted || picked == null) return;
+    HapticFeedback.selectionClick();
+    widget.onColorSelected(picked);
+  }
+
+  List<Color> _paletteColors() => PokiColorPickerHistory.mergedPalette(
+        presets: CollapsibleToolbar.palette,
+        activeColor: widget.selectedColor,
+      );
+
+  Widget _buildColorSwatch(Color color, Color text) {
+    final isSelected = widget.selectedColor.toARGB32() == color.toARGB32();
+    final isVeryLight = color.computeLuminance() > 0.8;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      child: GestureDetector(
+        onTap: () {
+          HapticFeedback.selectionClick();
+          widget.onColorSelected(color);
+        },
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 140),
+          width: 28,
+          height: 28,
+          decoration: BoxDecoration(
+            color: color,
+            shape: BoxShape.circle,
+            border: Border.all(
+              color: isSelected
+                  ? (isVeryLight ? text : Colors.white)
+                  : text.withValues(alpha: 0.16),
+              width: isSelected ? 2.5 : 1,
+            ),
+            boxShadow: isSelected
+                ? [
+                    BoxShadow(
+                      color:
+                          (isVeryLight ? text : color).withValues(alpha: 0.45),
+                      blurRadius: 8,
+                      spreadRadius: 1,
+                    ),
+                  ]
+                : null,
+          ),
+          child: isSelected
+              ? Icon(
+                  Icons.check_rounded,
+                  size: 15,
+                  color: isVeryLight ? text : Colors.white,
+                )
+              : null,
+        ),
+      ),
+    );
   }
 
   @override
@@ -253,12 +317,13 @@ class _CollapsibleToolbarState extends State<CollapsibleToolbar> {
             color: text.withValues(alpha: 0.12),
           ),
 
-          // 4. Renk + Boyut + Opaklık Önizleme Topu (Paneli Açar/Kapatır)
+          // 4. Renk + Boyut + Opaklık Önizleme Topu (Dokun: Çekmece, Basılı Tut: Renk Seçici)
           InkWell(
             onTap: () {
               HapticFeedback.selectionClick();
               widget.onToggleExpanded(!widget.isExpanded);
             },
+            onLongPress: _openColorPicker,
             borderRadius: BorderRadius.circular(20),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
@@ -415,58 +480,35 @@ class _CollapsibleToolbarState extends State<CollapsibleToolbar> {
 
           if (showPalette) ...[
             const SizedBox(height: 10),
-            // 2. Satır: 16 Renkli Cozy Palet
-            SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              physics: const BouncingScrollPhysics(),
-              child: Row(
-                children: CollapsibleToolbar.palette.map((color) {
-                  final isSelected =
-                      widget.selectedColor.toARGB32() == color.toARGB32();
-                  final isVeryLight = color.computeLuminance() > 0.8;
-                  return Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 4),
-                    child: GestureDetector(
-                      onTap: () {
-                        HapticFeedback.selectionClick();
-                        widget.onColorSelected(color);
-                      },
-                      child: AnimatedContainer(
-                        duration: const Duration(milliseconds: 140),
-                        width: 28,
-                        height: 28,
-                        decoration: BoxDecoration(
-                          color: color,
-                          shape: BoxShape.circle,
-                          border: Border.all(
-                            color: isSelected
-                                ? (isVeryLight ? text : Colors.white)
-                                : text.withValues(alpha: 0.16),
-                            width: isSelected ? 2.5 : 1,
-                          ),
-                          boxShadow: isSelected
-                              ? [
-                                  BoxShadow(
-                                    color: (isVeryLight ? text : color)
-                                        .withValues(alpha: 0.45),
-                                    blurRadius: 8,
-                                    spreadRadius: 1,
-                                  ),
-                                ]
-                              : null,
-                        ),
-                        child: isSelected
-                            ? Icon(
-                                Icons.check_rounded,
-                                size: 15,
-                                color: isVeryLight ? text : Colors.white,
-                              )
-                            : null,
-                      ),
+            // 2. Satır: Sabit Renk Seçici + Özel Renkler + 16 Cozy Palet
+            Row(
+              children: [
+                PokiColorPickerButton(
+                  activeColor: widget.selectedColor,
+                  isCustomActive: !PokiColorPickerHistory.isPreset(
+                    widget.selectedColor,
+                    CollapsibleToolbar.palette,
+                  ),
+                  onTap: _openColorPicker,
+                ),
+                Container(
+                  width: 1,
+                  height: 20,
+                  margin: const EdgeInsets.symmetric(horizontal: 6),
+                  color: text.withValues(alpha: 0.14),
+                ),
+                Expanded(
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    physics: const BouncingScrollPhysics(),
+                    child: Row(
+                      children: _paletteColors()
+                          .map((c) => _buildColorSwatch(c, text))
+                          .toList(),
                     ),
-                  );
-                }).toList(),
-              ),
+                  ),
+                ),
+              ],
             ),
           ],
 
