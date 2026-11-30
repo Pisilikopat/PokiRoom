@@ -210,10 +210,13 @@ class PokiCanvasPainter extends CustomPainter {
     double zoomScale,
   ) {
     final tool = controller.selectedTool;
-    if (tool == DrawingTool.hand || tool == DrawingTool.bucket) return;
+    if (tool == DrawingTool.hand) return;
 
     final invScale = (1.0 / (zoomScale <= 0 ? 1.0 : zoomScale)).clamp(0.15, 4.0);
-    final radius = (controller.strokeWidth * 0.5).clamp(2.0, 48.0);
+    final isBucket = tool == DrawingTool.bucket;
+    final radius = isBucket
+        ? (6.0 * invScale)
+        : (controller.strokeWidth * 0.5).clamp(2.0, 48.0);
     final isEraser =
         tool == DrawingTool.eraser || tool == DrawingTool.strokeEraser;
     final isNight = controller.paperStyle == CanvasPaperStyle.night;
@@ -221,11 +224,13 @@ class PokiCanvasPainter extends CustomPainter {
     final outerColor = isNight
         ? Colors.black.withValues(alpha: 0.55)
         : Colors.white.withValues(alpha: 0.80);
-    final innerColor = isEraser
-        ? const Color(0xFFE05263).withValues(alpha: 0.88)
-        : (isNight
-            ? Colors.white.withValues(alpha: 0.88)
-            : const Color(0xFF2D2725).withValues(alpha: 0.75));
+    final innerColor = isBucket
+        ? controller.selectedColor.withValues(alpha: 0.92)
+        : (isEraser
+            ? const Color(0xFFE05263).withValues(alpha: 0.88)
+            : (isNight
+                ? Colors.white.withValues(alpha: 0.88)
+                : const Color(0xFF2D2725).withValues(alpha: 0.75)));
 
     canvas.drawCircle(
       worldPos,
@@ -243,6 +248,15 @@ class PokiCanvasPainter extends CustomPainter {
         ..style = PaintingStyle.stroke
         ..strokeWidth = 1.3 * invScale,
     );
+    if (isBucket) {
+      canvas.drawCircle(
+        worldPos,
+        2.2 * invScale,
+        Paint()
+          ..color = innerColor
+          ..style = PaintingStyle.fill,
+      );
+    }
   }
 
   /// Kağıt zeminini, gölgesini ve kılavuz dokusunu çizer (ekran & PNG export paylaşır).
@@ -343,6 +357,46 @@ class PokiCanvasPainter extends CustomPainter {
     }
   }
 
+  /// Tamamlanmış çizimleri şeffaf arka planlı RGBA tampona rasterize eder (piksel hassas kova dolgu için).
+  static Future<({Uint8List rgba, int width, int height})?> rasterizeInkRgba({
+    required List<DrawingStroke> strokes,
+    required double paperWidth,
+    required double paperHeight,
+    int maxDimension = 1200,
+  }) async {
+    final longSide = math.max(paperWidth, paperHeight);
+    if (longSide <= 0) return null;
+    final double scale = (maxDimension / longSide).clamp(0.25, 1.0);
+    final int outW = math.max(1, (paperWidth * scale).round());
+    final int outH = math.max(1, (paperHeight * scale).round());
+
+    final recorder = ui.PictureRecorder();
+    final canvas = ui.Canvas(recorder);
+    if (scale != 1.0) {
+      canvas.scale(scale, scale);
+    }
+    final paperRect = Rect.fromLTWH(0, 0, paperWidth, paperHeight);
+    canvas.clipRect(paperRect);
+    drawInkLayer(canvas, strokes, paperRect);
+
+    final picture = recorder.endRecording();
+    ui.Image? image;
+    try {
+      image = await picture.toImage(outW, outH);
+      final byteData =
+          await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+      if (byteData == null) return null;
+      return (
+        rgba: byteData.buffer.asUint8List(),
+        width: outW,
+        height: outH,
+      );
+    } finally {
+      image?.dispose();
+      picture.dispose();
+    }
+  }
+
   /// PNG dışa aktarma için yüksek çözünürlüklü tam tuval oluşturur (`scale` ile boyut küçültülebilir).
   static Future<Uint8List?> renderToPngBytes({
     required List<DrawingStroke> strokes,
@@ -386,17 +440,35 @@ class PokiCanvasPainter extends CustomPainter {
 
     if (stroke.tool == DrawingTool.bucket) {
       final path = Path();
-      for (int i = 0; i < stroke.points.length - 1; i += 2) {
-        final p1 = stroke.points[i];
-        final p2 = stroke.points[i + 1];
-        // Alt piksel boşluklarını kapatmak için 0.45px bindirme
-        path.addRect(Rect.fromLTRB(p1.x - 0.45, p1.y - 0.45, p2.x + 0.45, p2.y + 0.45));
+      if (stroke.isBucketContour) {
+        path.fillType = PathFillType.evenOdd;
+        bool inSubpath = false;
+        for (int i = 0; i < stroke.points.length; i++) {
+          final p = stroke.points[i];
+          if (p.pressure <= 0.05 || !inSubpath) {
+            if (inSubpath) path.close();
+            path.moveTo(p.x, p.y);
+            inSubpath = true;
+          } else {
+            path.lineTo(p.x, p.y);
+          }
+        }
+        if (inSubpath) path.close();
+      } else {
+        for (int i = 0; i < stroke.points.length - 1; i += 2) {
+          final p1 = stroke.points[i];
+          final p2 = stroke.points[i + 1];
+          // Eski kova dikdörtgenleri için hafif dikiş bindirmesi
+          path.addRect(
+            Rect.fromLTRB(p1.x - 0.15, p1.y - 0.15, p2.x + 0.15, p2.y + 0.15),
+          );
+        }
       }
       canvas.drawPath(
         path,
         Paint()
           ..style = PaintingStyle.fill
-          ..color = stroke.color.withValues(alpha: stroke.opacity)
+          ..color = stroke.color.withValues(alpha: stroke.opacity.clamp(0.04, 1.0))
           ..isAntiAlias = true,
       );
       return;

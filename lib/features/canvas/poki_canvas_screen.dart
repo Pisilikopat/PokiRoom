@@ -59,6 +59,7 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen>
   bool _isMiddleClickPanning = false;
   Offset? _middlePanLastPos;
   bool _isSaving = false;
+  bool _isFilling = false;
 
   // Sıfır gecikmeli tek parmak çizim + kazara noktasız 2 parmak zoom durumu
   final Map<int, Offset> _activePointers = <int, Offset>{};
@@ -402,22 +403,12 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen>
       return;
     }
 
-    // Boya Kovası (Bucket Tool): Çekmeceyi kapat ve pürüzsüz doldur
+    // Boya Kovası (Bucket Tool): Çekmeceyi kapat ve piksel hassas konturla doldur
     if (_controller.selectedTool == DrawingTool.bucket) {
       if (_isToolbarExpanded) {
         setState(() => _isToolbarExpanded = false);
       }
-      final fillStroke = _controller.fillAt(
-        worldPoint: worldPoint,
-        paperWidth: paperWidth,
-        paperHeight: paperHeight,
-      );
-      if (fillStroke != null) {
-        HapticFeedback.lightImpact();
-        if (widget.isCoop) {
-          _sync?.sendOneShotStroke(fillStroke);
-        }
-      }
+      unawaited(_handleBucketFill(worldPoint));
       return;
     }
 
@@ -434,6 +425,85 @@ class _PokiCanvasScreenState extends State<PokiCanvasScreen>
     );
     if (widget.isCoop && _controller.currentStroke != null) {
       _sync?.sendStrokeStart(_controller.currentStroke!);
+    }
+  }
+
+  Future<void> _handleBucketFill(Offset worldPoint) async {
+    if (_isFilling || !mounted) return;
+    final pw = paperWidth;
+    final ph = paperHeight;
+    if (worldPoint.dx < 0 ||
+        worldPoint.dx > pw ||
+        worldPoint.dy < 0 ||
+        worldPoint.dy > ph) {
+      return;
+    }
+
+    if (_controller.strokes.isEmpty) {
+      final fullStroke = _controller.fillFullPaper(
+        paperWidth: pw,
+        paperHeight: ph,
+      );
+      HapticFeedback.lightImpact();
+      if (widget.isCoop) {
+        _sync?.sendOneShotStroke(fullStroke);
+      }
+      return;
+    }
+
+    _isFilling = true;
+    final startRev = _controller.strokesRevision;
+    final strokeSnapshot = List<DrawingStroke>.from(_controller.strokes);
+    try {
+      final raster = await PokiCanvasPainter.rasterizeInkRgba(
+        strokes: strokeSnapshot,
+        paperWidth: pw,
+        paperHeight: ph,
+      );
+      if (!mounted) return;
+      if (_controller.strokesRevision != startRev ||
+          _controller.paperWidth != pw ||
+          _controller.paperHeight != ph) {
+        return;
+      }
+
+      final fillStroke = raster != null
+          ? _controller.fillFromRgba(
+              worldPoint: worldPoint,
+              rgba: raster.rgba,
+              gridW: raster.width,
+              gridH: raster.height,
+              paperWidth: pw,
+              paperHeight: ph,
+            )
+          : _controller.fillAt(
+              worldPoint: worldPoint,
+              paperWidth: pw,
+              paperHeight: ph,
+            );
+
+      if (fillStroke != null) {
+        HapticFeedback.lightImpact();
+        if (widget.isCoop) {
+          _sync?.sendOneShotStroke(fillStroke);
+        }
+      }
+    } catch (e) {
+      debugPrint('[PokiCanvas] Bucket fill fallback: $e');
+      if (!mounted) return;
+      final fallback = _controller.fillAt(
+        worldPoint: worldPoint,
+        paperWidth: pw,
+        paperHeight: ph,
+      );
+      if (fallback != null) {
+        HapticFeedback.lightImpact();
+        if (widget.isCoop) {
+          _sync?.sendOneShotStroke(fallback);
+        }
+      }
+    } finally {
+      _isFilling = false;
     }
   }
 

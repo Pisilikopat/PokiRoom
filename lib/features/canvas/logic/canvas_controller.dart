@@ -296,6 +296,9 @@ class CanvasController extends ChangeNotifier {
 
   bool _strokeHitsPoint(DrawingStroke stroke, Offset point, double hitDistance) {
     if (stroke.tool == DrawingTool.bucket) {
+      if (stroke.isBucketContour) {
+        return _contourContainsPoint(stroke.points, point.dx, point.dy);
+      }
       for (int i = 0; i < stroke.points.length - 1; i += 2) {
         final p1 = stroke.points[i];
         final p2 = stroke.points[i + 1];
@@ -569,7 +572,230 @@ class CanvasController extends ChangeNotifier {
     }
   }
 
-  /// Boya Kovası (Bucket Tool) — Z-order + silgi farkındalıklı yüksek çözünürlüklü hızlı BFS dolgu
+  bool _contourContainsPoint(List<DrawingPoint> points, double px, double py) {
+    bool inside = false;
+    int i = 0;
+    while (i < points.length) {
+      int end = i + 1;
+      while (end < points.length && points[end].pressure > 0.05) {
+        end++;
+      }
+      final count = end - i;
+      if (count >= 3) {
+        for (int a = 0; a < count; a++) {
+          final p1 = points[i + a];
+          final p2 = points[i + ((a + 1) % count)];
+          final crossesY = (p1.y > py) != (p2.y > py);
+          if (crossesY) {
+            final intersectX =
+                (p2.x - p1.x) * (py - p1.y) / (p2.y - p1.y) + p1.x;
+            if (px < intersectX) {
+              inside = !inside;
+            }
+          }
+        }
+      }
+      i = end;
+    }
+    return inside;
+  }
+
+  /// Gerçek Skia/CanvasKit çıktısından piksel hassasiyetli ve pürüzsüz konturlu kova dolgu üretir.
+  DrawingStroke? fillFromRgba({
+    required Offset worldPoint,
+    required Uint8List rgba,
+    required int gridW,
+    required int gridH,
+    double? paperWidth,
+    double? paperHeight,
+  }) {
+    final pw = paperWidth ?? this.paperWidth;
+    final ph = paperHeight ?? this.paperHeight;
+    if (worldPoint.dx < 0 ||
+        worldPoint.dx > pw ||
+        worldPoint.dy < 0 ||
+        worldPoint.dy > ph ||
+        gridW <= 0 ||
+        gridH <= 0 ||
+        rgba.length < gridW * gridH * 4) {
+      return null;
+    }
+
+    if (_strokes.isEmpty) {
+      return fillFullPaper(paperWidth: pw, paperHeight: ph);
+    }
+
+    final int startX = (worldPoint.dx * gridW / pw).floor().clamp(0, gridW - 1);
+    final int startY = (worldPoint.dy * gridH / ph).floor().clamp(0, gridH - 1);
+    final int startIdx = startY * gridW + startX;
+    final int sOff = startIdx << 2;
+
+    final int sr = rgba[sOff];
+    final int sg = rgba[sOff + 1];
+    final int sb = rgba[sOff + 2];
+    final int sa = rgba[sOff + 3];
+    final bool fillingEmpty = sa < 36;
+
+    // Zaten aynı renk ve saydamlıktaki dolu alana dokunulduysa gereksiz yeni katman ekleme
+    if (!fillingEmpty) {
+      final int targetA = (opacity.clamp(0.04, 1.0) * 255).round();
+      final double alphaRatio = targetA / 255.0;
+      final int targetR = ((selectedColor.r * 255.0) * alphaRatio).round();
+      final int targetG = ((selectedColor.g * 255.0) * alphaRatio).round();
+      final int targetB = ((selectedColor.b * 255.0) * alphaRatio).round();
+      if ((sr - targetR).abs() <= 8 &&
+          (sg - targetG).abs() <= 8 &&
+          (sb - targetB).abs() <= 8 &&
+          (sa - targetA).abs() <= 8) {
+        return null;
+      }
+    }
+
+    bool matchesStart(int pixelIdx) {
+      final int o = pixelIdx << 2;
+      final int a = rgba[o + 3];
+      if (fillingEmpty) {
+        return a <= 36;
+      }
+      if (a < 24) return false;
+      final int dr = (rgba[o] - sr).abs();
+      final int dg = (rgba[o + 1] - sg).abs();
+      final int db = (rgba[o + 2] - sb).abs();
+      final int da = (a - sa).abs();
+      return dr <= 32 &&
+          dg <= 32 &&
+          db <= 32 &&
+          da <= 32 &&
+          (dr + dg + db + da) <= 84;
+    }
+
+    final total = gridW * gridH;
+    final mask = Uint8List(total);
+    final queue = Int32List(total);
+    int head = 0;
+    int tail = 0;
+
+    mask[startIdx] = 1;
+    queue[tail++] = startIdx;
+
+    int minX = startX, maxX = startX, minY = startY, maxY = startY;
+
+    while (head < tail) {
+      final int idx = queue[head++];
+      final int cx = idx % gridW;
+      final int cy = idx ~/ gridW;
+      if (cx < minX) minX = cx;
+      if (cx > maxX) maxX = cx;
+      if (cy < minY) minY = cy;
+      if (cy > maxY) maxY = cy;
+
+      if (cx > 0) {
+        final left = idx - 1;
+        if (mask[left] == 0 && matchesStart(left)) {
+          mask[left] = 1;
+          queue[tail++] = left;
+        }
+      }
+      if (cx < gridW - 1) {
+        final right = idx + 1;
+        if (mask[right] == 0 && matchesStart(right)) {
+          mask[right] = 1;
+          queue[tail++] = right;
+        }
+      }
+      if (cy > 0) {
+        final up = idx - gridW;
+        if (mask[up] == 0 && matchesStart(up)) {
+          mask[up] = 1;
+          queue[tail++] = up;
+        }
+      }
+      if (cy < gridH - 1) {
+        final down = idx + gridW;
+        if (mask[down] == 0 && matchesStart(down)) {
+          mask[down] = 1;
+          queue[tail++] = down;
+        }
+      }
+    }
+
+    // 2. Geçiş: Anti-aliasing kenar halesini beyaz boşluk bırakmadan yumuşakça kapat
+    void tryAbsorbFringe(int nIdx, int nx, int ny) {
+      if (mask[nIdx] != 0) return;
+      final int o = nIdx << 2;
+      final int na = rgba[o + 3];
+      if (fillingEmpty) {
+        if (na >= 130) return;
+      } else {
+        if (na == 0) return;
+        final int diffSum = (rgba[o] - sr).abs() +
+            (rgba[o + 1] - sg).abs() +
+            (rgba[o + 2] - sb).abs() +
+            (na - sa).abs();
+        if (na >= 130 && diffSum > 195) return;
+      }
+      mask[nIdx] = 2;
+      if (nx < minX) minX = nx;
+      if (nx > maxX) maxX = nx;
+      if (ny < minY) minY = ny;
+      if (ny > maxY) maxY = ny;
+    }
+
+    for (int i = 0; i < tail; i++) {
+      final int idx = queue[i];
+      final int cx = idx % gridW;
+      final int cy = idx ~/ gridW;
+      if (cx > 0) tryAbsorbFringe(idx - 1, cx - 1, cy);
+      if (cx < gridW - 1) tryAbsorbFringe(idx + 1, cx + 1, cy);
+      if (cy > 0) tryAbsorbFringe(idx - gridW, cx, cy - 1);
+      if (cy < gridH - 1) tryAbsorbFringe(idx + gridW, cx, cy + 1);
+    }
+
+    return _commitBucketFromMask(
+      mask: mask,
+      gridW: gridW,
+      gridH: gridH,
+      paperWidth: pw,
+      paperHeight: ph,
+      minX: minX,
+      maxX: maxX,
+      minY: minY,
+      maxY: maxY,
+    );
+  }
+
+  /// Tam kağıdı dolduran anlık 4-köşeli vektörel kova dolgu üretir.
+  DrawingStroke fillFullPaper({
+    double? paperWidth,
+    double? paperHeight,
+  }) {
+    final pw = paperWidth ?? this.paperWidth;
+    final ph = paperHeight ?? this.paperHeight;
+    final ts = _nextTimestampMs();
+    final stroke = DrawingStroke(
+      id: _nextStrokeId(ts),
+      authorId: myId,
+      authorNickname: _myNickname,
+      tool: DrawingTool.bucket,
+      color: selectedColor,
+      strokeWidth: 2.0,
+      opacity: opacity,
+      createdAtMs: ts,
+      points: [
+        const DrawingPoint(x: 0, y: 0, pressure: 0.0),
+        DrawingPoint(x: pw, y: 0, pressure: 1.0),
+        DrawingPoint(x: pw, y: ph, pressure: 1.0),
+        DrawingPoint(x: 0, y: ph, pressure: 1.0),
+      ],
+    );
+    _insertSorted(stroke);
+    _undoStack.add(_HistoryEntry(_HistoryOp.addStroke, stroke));
+    _redoStack.clear();
+    notifyListeners();
+    return stroke;
+  }
+
+  /// Boya Kovası (Bucket Tool) — Saf Dart renk-duyarlı + eğri & damga uyumlu hızlı BFS dolgu (test & fallback).
   DrawingStroke? fillAt({
     required Offset worldPoint,
     double? paperWidth,
@@ -584,155 +810,243 @@ class CanvasController extends ChangeNotifier {
       return null;
     }
 
-    // Aktif kağıt en-boy oranını koruyarak ~480.000 hücreli yüksek çözünürlüklü grid kur
-    final double aspect = pw / ph;
-    final int gridH = (800 / math.sqrt(aspect / 0.75)).round().clamp(450, 900);
-    final int gridW = (gridH * aspect).round().clamp(450, 960);
+    if (_strokes.isEmpty) {
+      return fillFullPaper(paperWidth: pw, paperHeight: ph);
+    }
+
+    final double longSide = math.max(pw, ph);
+    final double scale = (1200.0 / longSide).clamp(0.25, 1.0);
+    final int gridW = math.max(1, (pw * scale).round());
+    final int gridH = math.max(1, (ph * scale).round());
 
     final double scaleX = gridW / pw;
     final double scaleY = gridH / ph;
     final double avgScale = (scaleX + scaleY) * 0.5;
 
-    final grid = Uint8List(gridW * gridH);
+    final colorGrid = Uint32List(gridW * gridH);
 
-    // Mevcut çizgileri Z-order sırasıyla ızgaraya işle (silgi barrier'ı temizler)
+    // Mevcut çizgileri Z-order sırasıyla renk ızgarasına işle
     for (final stroke in _strokes) {
       if (stroke.tool == DrawingTool.bucket) {
-        for (int i = 0; i < stroke.points.length - 1; i += 2) {
-          final p1 = stroke.points[i];
-          final p2 = stroke.points[i + 1];
-          final x1 = (p1.x * scaleX).round().clamp(0, gridW - 1);
-          final y1 = (p1.y * scaleY).round().clamp(0, gridH - 1);
-          final x2 = (p2.x * scaleX).round().clamp(0, gridW - 1);
-          final y2 = (p2.y * scaleY).round().clamp(0, gridH - 1);
-          for (int y = y1; y <= y2; y++) {
-            final rowOffset = y * gridW;
-            for (int x = x1; x <= x2; x++) {
-              grid[rowOffset + x] = 1;
+        final fillRgb = stroke.color.toARGB32() | 0xFF000000;
+        if (stroke.isBucketContour) {
+          _rasterizeContourFill(
+            colorGrid,
+            gridW,
+            gridH,
+            stroke.points,
+            scaleX,
+            scaleY,
+            fillRgb,
+          );
+        } else {
+          for (int i = 0; i < stroke.points.length - 1; i += 2) {
+            final p1 = stroke.points[i];
+            final p2 = stroke.points[i + 1];
+            final x1 = (p1.x * scaleX).round().clamp(0, gridW - 1);
+            final y1 = (p1.y * scaleY).round().clamp(0, gridH - 1);
+            final x2 = (p2.x * scaleX).round().clamp(0, gridW - 1);
+            final y2 = (p2.y * scaleY).round().clamp(0, gridH - 1);
+            for (int y = y1; y <= y2; y++) {
+              final rowOffset = y * gridW;
+              for (int x = x1; x <= x2; x++) {
+                colorGrid[rowOffset + x] = fillRgb;
+              }
             }
           }
         }
         continue;
       }
 
-      final int value = stroke.isEraser ? 0 : 1;
+      final int value =
+          stroke.isEraser ? 0 : (stroke.color.toARGB32() | 0xFF000000);
+
+      if (stroke.tool == DrawingTool.pawStamp ||
+          stroke.tool == DrawingTool.heartStamp) {
+        final double minSpacing = math.max(22.0, stroke.strokeWidth * 2.9);
+        final double rCells = (stroke.strokeWidth * 1.45 * avgScale).clamp(1.0, 40.0);
+        Offset? lastDrawn;
+        for (final p in stroke.points) {
+          if (lastDrawn != null &&
+              (p.offset - lastDrawn).distance < minSpacing) {
+            continue;
+          }
+          lastDrawn = p.offset;
+          _paintGridDisk(
+            colorGrid,
+            gridW,
+            gridH,
+            (p.x * scaleX).round(),
+            (p.y * scaleY).round(),
+            rCells,
+            value,
+          );
+        }
+        continue;
+      }
+
       final double effectiveStrokeWidth = stroke.isEraser
           ? stroke.strokeWidth * 2.2
           : (stroke.tool == DrawingTool.highlighter
-              ? stroke.strokeWidth * 1.9
+              ? stroke.strokeWidth * 2.0
               : stroke.strokeWidth);
-      final int radius =
-          (effectiveStrokeWidth * 0.5 * avgScale).round().clamp(1, 24);
+      final double rCells = (effectiveStrokeWidth * 0.5 * avgScale).clamp(0.45, 28.0);
 
       if (stroke.points.length == 1) {
         final p = stroke.points[0];
         _paintGridDisk(
-          grid,
+          colorGrid,
           gridW,
           gridH,
           (p.x * scaleX).round(),
           (p.y * scaleY).round(),
-          radius,
+          rCells,
           value,
         );
         continue;
       }
 
+      // Kuadratik Bezier orta nokta alt-örneklemesi ile eğri duvarlarını doğru çiz
+      Offset prev = stroke.points[0].offset;
       for (int i = 0; i < stroke.points.length - 1; i++) {
-        final p1 = stroke.points[i];
-        final p2 = stroke.points[i + 1];
+        final p0 = stroke.points[i].offset;
+        final p1 = stroke.points[i + 1].offset;
+        final mid = Offset((p0.dx + p1.dx) * 0.5, (p0.dy + p1.dy) * 0.5);
+        final quarter = Offset(
+          0.25 * prev.dx + 0.5 * p0.dx + 0.25 * mid.dx,
+          0.25 * prev.dy + 0.5 * p0.dy + 0.25 * mid.dy,
+        );
         _rasterizeLine(
-          grid,
+          colorGrid,
           gridW,
           gridH,
-          (p1.x * scaleX).round(),
-          (p1.y * scaleY).round(),
-          (p2.x * scaleX).round(),
-          (p2.y * scaleY).round(),
-          radius,
+          (prev.dx * scaleX).round(),
+          (prev.dy * scaleY).round(),
+          (quarter.dx * scaleX).round(),
+          (quarter.dy * scaleY).round(),
+          rCells,
           value,
         );
+        _rasterizeLine(
+          colorGrid,
+          gridW,
+          gridH,
+          (quarter.dx * scaleX).round(),
+          (quarter.dy * scaleY).round(),
+          (mid.dx * scaleX).round(),
+          (mid.dy * scaleY).round(),
+          rCells,
+          value,
+        );
+        prev = mid;
       }
+      final last = stroke.points.last.offset;
+      _rasterizeLine(
+        colorGrid,
+        gridW,
+        gridH,
+        (prev.dx * scaleX).round(),
+        (prev.dy * scaleY).round(),
+        (last.dx * scaleX).round(),
+        (last.dy * scaleY).round(),
+        rCells,
+        value,
+      );
     }
 
-    final startX = (worldPoint.dx * scaleX).round().clamp(0, gridW - 1);
-    final startY = (worldPoint.dy * scaleY).round().clamp(0, gridH - 1);
-
-    if (grid[startY * gridW + startX] != 0) {
+    final startX = (worldPoint.dx * scaleX).floor().clamp(0, gridW - 1);
+    final startY = (worldPoint.dy * scaleY).floor().clamp(0, gridH - 1);
+    final startIdx = startY * gridW + startX;
+    final int startColor = colorGrid[startIdx];
+    final int newRgb = selectedColor.toARGB32() | 0xFF000000;
+    if (startColor != 0 && startColor == newRgb) {
       return null;
     }
 
+    final mask = Uint8List(gridW * gridH);
     final queue = Int32List(gridW * gridH);
     int head = 0;
     int tail = 0;
 
-    final startIdx = startY * gridW + startX;
-    grid[startIdx] = 2;
+    mask[startIdx] = 1;
     queue[tail++] = startIdx;
+
+    int minX = startX, maxX = startX, minY = startY, maxY = startY;
 
     while (head < tail) {
       final idx = queue[head++];
       final cx = idx % gridW;
       final cy = idx ~/ gridW;
+      if (cx < minX) minX = cx;
+      if (cx > maxX) maxX = cx;
+      if (cy < minY) minY = cy;
+      if (cy > maxY) maxY = cy;
 
       if (cx > 0) {
         final left = idx - 1;
-        if (grid[left] == 0) {
-          grid[left] = 2;
+        if (mask[left] == 0 && colorGrid[left] == startColor) {
+          mask[left] = 1;
           queue[tail++] = left;
         }
       }
       if (cx < gridW - 1) {
         final right = idx + 1;
-        if (grid[right] == 0) {
-          grid[right] = 2;
+        if (mask[right] == 0 && colorGrid[right] == startColor) {
+          mask[right] = 1;
           queue[tail++] = right;
         }
       }
       if (cy > 0) {
         final up = idx - gridW;
-        if (grid[up] == 0) {
-          grid[up] = 2;
+        if (mask[up] == 0 && colorGrid[up] == startColor) {
+          mask[up] = 1;
           queue[tail++] = up;
         }
       }
       if (cy < gridH - 1) {
         final down = idx + gridW;
-        if (grid[down] == 0) {
-          grid[down] = 2;
+        if (mask[down] == 0 && colorGrid[down] == startColor) {
+          mask[down] = 1;
           queue[tail++] = down;
         }
       }
     }
 
-    final fillPoints = <DrawingPoint>[];
-    final double invScaleX = pw / gridW;
-    final double invScaleY = ph / gridH;
+    return _commitBucketFromMask(
+      mask: mask,
+      gridW: gridW,
+      gridH: gridH,
+      paperWidth: pw,
+      paperHeight: ph,
+      minX: minX,
+      maxX: maxX,
+      minY: minY,
+      maxY: maxY,
+    );
+  }
 
-    for (int y = 0; y < gridH; y++) {
-      int x = 0;
-      final rowOffset = y * gridW;
-      while (x < gridW) {
-        if (grid[rowOffset + x] == 2) {
-          final startSpanX = x;
-          while (x < gridW && grid[rowOffset + x] == 2) {
-            x++;
-          }
-          final endSpanX = x;
-          fillPoints.add(DrawingPoint(
-            x: startSpanX * invScaleX,
-            y: y * invScaleY,
-          ));
-          fillPoints.add(DrawingPoint(
-            x: endSpanX * invScaleX,
-            y: (y + 1) * invScaleY,
-          ));
-        } else {
-          x++;
-        }
-      }
-    }
-
+  DrawingStroke? _commitBucketFromMask({
+    required Uint8List mask,
+    required int gridW,
+    required int gridH,
+    required double paperWidth,
+    required double paperHeight,
+    required int minX,
+    required int maxX,
+    required int minY,
+    required int maxY,
+  }) {
+    final fillPoints = _traceSmoothContours(
+      mask: mask,
+      gridW: gridW,
+      gridH: gridH,
+      paperWidth: paperWidth,
+      paperHeight: paperHeight,
+      minX: minX,
+      maxX: maxX,
+      minY: minY,
+      maxY: maxY,
+    );
     if (fillPoints.isEmpty) return null;
 
     final ts = _nextTimestampMs();
@@ -742,7 +1056,7 @@ class CanvasController extends ChangeNotifier {
       authorNickname: _myNickname,
       tool: DrawingTool.bucket,
       color: selectedColor,
-      strokeWidth: 1.0,
+      strokeWidth: 2.0,
       opacity: opacity,
       createdAtMs: ts,
       points: fillPoints,
@@ -755,21 +1069,302 @@ class CanvasController extends ChangeNotifier {
     return fillStroke;
   }
 
+  /// İkili maske bölgesinin tüm dış sınır ve iç boşluklarını Ramer-Douglas-Peucker ile pürüzsüzleştirip vektörleştirir.
+  List<DrawingPoint> _traceSmoothContours({
+    required Uint8List mask,
+    required int gridW,
+    required int gridH,
+    required double paperWidth,
+    required double paperHeight,
+    required int minX,
+    required int maxX,
+    required int minY,
+    required int maxY,
+  }) {
+    final int stride = gridW + 1;
+    final outMask = Uint8List((gridW + 1) * (gridH + 1));
+
+    for (int y = minY; y <= maxY; y++) {
+      final int rowOff = y * gridW;
+      for (int x = minX; x <= maxX; x++) {
+        if (mask[rowOff + x] == 0) continue;
+        if (y == 0 || mask[rowOff - gridW + x] == 0) {
+          outMask[y * stride + x] |= 1; // E
+        }
+        if (x == gridW - 1 || mask[rowOff + x + 1] == 0) {
+          outMask[y * stride + x + 1] |= 2; // S
+        }
+        if (y == gridH - 1 || mask[rowOff + gridW + x] == 0) {
+          outMask[(y + 1) * stride + x + 1] |= 4; // W
+        }
+        if (x == 0 || mask[rowOff + x - 1] == 0) {
+          outMask[(y + 1) * stride + x] |= 8; // N
+        }
+      }
+    }
+
+    const dx = <int>[1, 0, -1, 0];
+    const dy = <int>[0, 1, 0, -1];
+    final loops = <({List<({int x, int y})> pts, int absArea2})>[];
+    final int safetyLimit = (maxX - minX + 3) * (maxY - minY + 3) * 4;
+
+    for (int vy = minY; vy <= maxY + 1; vy++) {
+      for (int vx = minX; vx <= maxX + 1; vx++) {
+        while (outMask[vy * stride + vx] != 0) {
+          final int firstBits = outMask[vy * stride + vx];
+          int startDir = 0;
+          for (int d = 0; d < 4; d++) {
+            if ((firstBits & (1 << d)) != 0) {
+              startDir = d;
+              break;
+            }
+          }
+
+          final raw = <({int x, int y})>[];
+          int curX = vx;
+          int curY = vy;
+          outMask[vy * stride + vx] &= ~(1 << startDir);
+          raw.add((x: curX, y: curY));
+          curX += dx[startDir];
+          curY += dy[startDir];
+          int prevDir = startDir;
+          int steps = 0;
+
+          while ((curX != vx || curY != vy) && steps < safetyLimit) {
+            steps++;
+            final int cIdx = curY * stride + curX;
+            final int bits = outMask[cIdx];
+            if (bits == 0) break;
+
+            int nextDir = -1;
+            final int rightTurn = (prevDir + 1) & 3;
+            final int leftTurn = (prevDir + 3) & 3;
+            final int uTurn = (prevDir + 2) & 3;
+            for (final candidate in [rightTurn, prevDir, leftTurn, uTurn]) {
+              if ((bits & (1 << candidate)) != 0) {
+                nextDir = candidate;
+                break;
+              }
+            }
+            if (nextDir == -1) break;
+
+            outMask[cIdx] &= ~(1 << nextDir);
+            if (nextDir != prevDir) {
+              raw.add((x: curX, y: curY));
+            }
+            curX += dx[nextDir];
+            curY += dy[nextDir];
+            prevDir = nextDir;
+          }
+
+          if (prevDir == startDir && raw.length >= 2) {
+            raw.removeAt(0);
+          }
+          if (raw.length < 3) continue;
+
+          int area2 = 0;
+          for (int i = 0; i < raw.length; i++) {
+            final a = raw[i];
+            final b = raw[(i + 1) % raw.length];
+            area2 += a.x * b.y - b.x * a.y;
+          }
+          loops.add((pts: raw, absArea2: area2.abs()));
+        }
+      }
+    }
+
+    if (loops.isEmpty) return const [];
+
+    loops.sort((a, b) => b.absArea2.compareTo(a.absArea2));
+
+    final double invScaleX = paperWidth / gridW;
+    final double invScaleY = paperHeight / gridH;
+    final outPoints = <DrawingPoint>[];
+
+    for (int li = 0; li < loops.length; li++) {
+      final loop = loops[li];
+      // Büyük dış sınırı koru; anti-aliasing köşesindeki tek piksellik mikro iğne deliklerini atla
+      if (li > 0 && loop.absArea2 < 4) continue;
+
+      final simplified = _simplifyClosedPolygon(loop.pts, epsilon: 0.72);
+      if (simplified.length < 3) continue;
+
+      for (int i = 0; i < simplified.length; i++) {
+        final v = simplified[i];
+        outPoints.add(DrawingPoint(
+          x: (v.x * invScaleX).clamp(0.0, paperWidth),
+          y: (v.y * invScaleY).clamp(0.0, paperHeight),
+          pressure: i == 0 ? 0.0 : 1.0,
+        ));
+      }
+    }
+    return outPoints;
+  }
+
+  List<({int x, int y})> _simplifyClosedPolygon(
+    List<({int x, int y})> pts, {
+    required double epsilon,
+  }) {
+    if (pts.length <= 4) return pts;
+
+    int splitIdx = 0;
+    double maxDistSq = -1.0;
+    final p0 = pts[0];
+    for (int i = 1; i < pts.length; i++) {
+      final dx = (pts[i].x - p0.x).toDouble();
+      final dy = (pts[i].y - p0.y).toDouble();
+      final d2 = dx * dx + dy * dy;
+      if (d2 > maxDistSq) {
+        maxDistSq = d2;
+        splitIdx = i;
+      }
+    }
+    if (splitIdx == 0) return pts;
+
+    final chainA = pts.sublist(0, splitIdx + 1);
+    final chainB = [...pts.sublist(splitIdx), p0];
+
+    final simA = _rdpOpen(chainA, epsilon);
+    final simB = _rdpOpen(chainB, epsilon);
+
+    final merged = <({int x, int y})>[
+      ...simA.sublist(0, simA.length - 1),
+      ...simB.sublist(0, simB.length - 1),
+    ];
+    return merged.length >= 3 ? merged : pts;
+  }
+
+  List<({int x, int y})> _rdpOpen(List<({int x, int y})> pts, double epsilon) {
+    if (pts.length <= 2) return pts;
+    final epsSq = epsilon * epsilon;
+    final keep = List<bool>.filled(pts.length, false);
+    keep[0] = true;
+    keep[pts.length - 1] = true;
+
+    final stack = <({int start, int end})>[(start: 0, end: pts.length - 1)];
+    while (stack.isNotEmpty) {
+      final range = stack.removeLast();
+      final a = pts[range.start];
+      final b = pts[range.end];
+      final abx = (b.x - a.x).toDouble();
+      final aby = (b.y - a.y).toDouble();
+      final abLenSq = abx * abx + aby * aby;
+
+      double bestDistSq = -1.0;
+      int bestIdx = -1;
+      for (int i = range.start + 1; i < range.end; i++) {
+        final p = pts[i];
+        final apx = (p.x - a.x).toDouble();
+        final apy = (p.y - a.y).toDouble();
+        final double distSq;
+        if (abLenSq <= 1e-9) {
+          distSq = apx * apx + apy * apy;
+        } else {
+          final cross = apx * aby - apy * abx;
+          distSq = (cross * cross) / abLenSq;
+        }
+        if (distSq > bestDistSq) {
+          bestDistSq = distSq;
+          bestIdx = i;
+        }
+      }
+
+      if (bestIdx != -1 && bestDistSq > epsSq) {
+        keep[bestIdx] = true;
+        if (bestIdx - range.start > 1) {
+          stack.add((start: range.start, end: bestIdx));
+        }
+        if (range.end - bestIdx > 1) {
+          stack.add((start: bestIdx, end: range.end));
+        }
+      }
+    }
+
+    return [
+      for (int i = 0; i < pts.length; i++)
+        if (keep[i]) pts[i],
+    ];
+  }
+
+  void _rasterizeContourFill(
+    Uint32List grid,
+    int gridW,
+    int gridH,
+    List<DrawingPoint> points,
+    double scaleX,
+    double scaleY,
+    int fillRgb,
+  ) {
+    final contours = <List<Offset>>[];
+    int i = 0;
+    double minY = double.infinity;
+    double maxY = -double.infinity;
+    while (i < points.length) {
+      int end = i + 1;
+      while (end < points.length && points[end].pressure > 0.05) {
+        end++;
+      }
+      if (end - i >= 3) {
+        final loop = <Offset>[];
+        for (int k = i; k < end; k++) {
+          final gx = points[k].x * scaleX;
+          final gy = points[k].y * scaleY;
+          if (gy < minY) minY = gy;
+          if (gy > maxY) maxY = gy;
+          loop.add(Offset(gx, gy));
+        }
+        contours.add(loop);
+      }
+      i = end;
+    }
+    if (contours.isEmpty) return;
+
+    final int yStart = minY.floor().clamp(0, gridH - 1);
+    final int yEnd = maxY.ceil().clamp(0, gridH - 1);
+    final xs = <double>[];
+
+    for (int y = yStart; y <= yEnd; y++) {
+      final double scanY = y + 0.5;
+      xs.clear();
+      for (final loop in contours) {
+        for (int a = 0; a < loop.length; a++) {
+          final p1 = loop[a];
+          final p2 = loop[(a + 1) % loop.length];
+          if ((p1.dy <= scanY && p2.dy > scanY) ||
+              (p2.dy <= scanY && p1.dy > scanY)) {
+            xs.add(p1.dx + (scanY - p1.dy) * (p2.dx - p1.dx) / (p2.dy - p1.dy));
+          }
+        }
+      }
+      if (xs.length < 2) continue;
+      xs.sort();
+      final int rowOff = y * gridW;
+      for (int k = 0; k + 1 < xs.length; k += 2) {
+        final int xStart = xs[k].floor().clamp(0, gridW - 1);
+        final int xEnd = (xs[k + 1] - 0.01).floor().clamp(-1, gridW - 1);
+        for (int x = xStart; x <= xEnd; x++) {
+          grid[rowOff + x] = fillRgb;
+        }
+      }
+    }
+  }
+
   void _paintGridDisk(
-    Uint8List grid,
+    Uint32List grid,
     int w,
     int h,
     int cx,
     int cy,
-    int radius,
+    double radius,
     int value,
   ) {
+    final rCeil = radius.ceil();
     final r2 = radius * radius;
-    for (int ry = -radius; ry <= radius; ry++) {
+    for (int ry = -rCeil; ry <= rCeil; ry++) {
       final ny = cy + ry;
       if (ny < 0 || ny >= h) continue;
       final rowOff = ny * w;
-      for (int rx = -radius; rx <= radius; rx++) {
+      for (int rx = -rCeil; rx <= rCeil; rx++) {
         final nx = cx + rx;
         if (nx < 0 || nx >= w) continue;
         if (rx * rx + ry * ry <= r2) {
@@ -780,14 +1375,14 @@ class CanvasController extends ChangeNotifier {
   }
 
   void _rasterizeLine(
-    Uint8List grid,
+    Uint32List grid,
     int w,
     int h,
     int x0,
     int y0,
     int x1,
     int y1,
-    int radius,
+    double radius,
     int value,
   ) {
     int dx = (x1 - x0).abs();

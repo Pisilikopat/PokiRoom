@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:poki_room/features/canvas/logic/canvas_controller.dart';
@@ -677,6 +679,194 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(controller.color, const Color(0xFFFF5500));
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('Upgraded Bucket Tool (Vector Contours, Recolor & RGBA Fill)', () {
+    test('contour bucket stroke roundtrips subpath moveTo markers cleanly', () {
+      final stroke = DrawingStroke(
+        id: 'u1_bucket_1',
+        authorId: 'u1',
+        authorNickname: 'Arda',
+        tool: DrawingTool.bucket,
+        color: const Color(0xFFE88A9A),
+        strokeWidth: 2.0,
+        opacity: 0.9,
+        createdAtMs: 2500,
+        points: const [
+          DrawingPoint(x: 10, y: 10, pressure: 0.0),
+          DrawingPoint(x: 100, y: 10, pressure: 1.0),
+          DrawingPoint(x: 100, y: 100, pressure: 1.0),
+          DrawingPoint(x: 10, y: 100, pressure: 1.0),
+          // İç boşluk alt-yolu (hole subpath)
+          DrawingPoint(x: 40, y: 40, pressure: 0.0),
+          DrawingPoint(x: 40, y: 60, pressure: 1.0),
+          DrawingPoint(x: 60, y: 60, pressure: 1.0),
+          DrawingPoint(x: 60, y: 40, pressure: 1.0),
+        ],
+      );
+
+      final decoded = DrawingStroke.fromMap(stroke.toMap(compact: true));
+      expect(decoded.isBucketContour, isTrue);
+      expect(decoded.points.length, 8);
+      expect(decoded.points[0].pressure, 0.0);
+      expect(decoded.points[4].pressure, 0.0);
+    });
+
+    test('bucket supports recoloring existing fills and strokeEraser hit testing', () {
+      final controller = CanvasController(
+        myId: 'u1',
+        myNickname: 'Arda',
+      );
+      addTearDown(controller.dispose);
+
+      // Kapalı çerçeve çiz (100,100)-(400,400)
+      controller.selectedTool = DrawingTool.pen;
+      controller.strokeWidth = 10.0;
+      controller.startStroke(const Offset(100, 100), paperWidth: 600, paperHeight: 800);
+      controller.appendPoint(const Offset(400, 100), paperWidth: 600, paperHeight: 800);
+      controller.appendPoint(const Offset(400, 400), paperWidth: 600, paperHeight: 800);
+      controller.appendPoint(const Offset(100, 400), paperWidth: 600, paperHeight: 800);
+      controller.appendPoint(const Offset(100, 100), paperWidth: 600, paperHeight: 800);
+      controller.endStroke();
+
+      // 1. Kırmızı doldur
+      controller.selectedTool = DrawingTool.bucket;
+      controller.selectedColor = const Color(0xFFFF0000);
+      final redFill = controller.fillAt(
+        worldPoint: const Offset(250, 250),
+        paperWidth: 600,
+        paperHeight: 800,
+      );
+      expect(redFill, isNotNull);
+      expect(redFill!.isBucketContour, isTrue);
+      expect(redFill.points.any((p) => p.y < 10.0), isFalse);
+
+      // 2. Aynı renkle tekrar basınca gereksiz katman eklememeli
+      final sameColorNoOp = controller.fillAt(
+        worldPoint: const Offset(250, 250),
+        paperWidth: 600,
+        paperHeight: 800,
+      );
+      expect(sameColorNoOp, isNull);
+
+      // 3. Mavi ile üstünü yeniden boya (recolor!)
+      controller.selectedColor = const Color(0xFF0055FF);
+      final blueFill = controller.fillAt(
+        worldPoint: const Offset(250, 250),
+        paperWidth: 600,
+        paperHeight: 800,
+      );
+      expect(blueFill, isNotNull);
+      expect(blueFill!.color, const Color(0xFF0055FF));
+      expect(blueFill.points.any((p) => p.y < 10.0), isFalse);
+
+      // 4. Çizgi Sil (deleteStrokeAt) kontur kovayı hedefleyip silebilmeli
+      final deleted = controller.deleteStrokeAt(const Offset(250, 250));
+      expect(deleted?.id, blueFill.id);
+    });
+
+    test('rasterizeInkRgba + fillFromRgba fills curved closed path without leaks and exports PNG', () async {
+      final controller = CanvasController(
+        myId: 'u1',
+        myNickname: 'Arda',
+      );
+      addTearDown(controller.dispose);
+
+      // Düzgün eğri bir çember çiz (250,250 merkez, r=90)
+      controller.selectedTool = DrawingTool.pen;
+      controller.selectedColor = const Color(0xFF2D2725);
+      controller.strokeWidth = 4.0;
+      controller.startStroke(const Offset(340, 250), paperWidth: 500, paperHeight: 500);
+      for (int step = 1; step <= 24; step++) {
+        final angle = step * math.pi * 2 / 24;
+        controller.appendPoint(
+          Offset(250 + 90 * math.cos(angle), 250 + 90 * math.sin(angle)),
+          paperWidth: 500,
+          paperHeight: 500,
+        );
+      }
+      controller.endStroke();
+
+      controller.selectedTool = DrawingTool.bucket;
+      controller.selectedColor = const Color(0xFFE88A9A);
+
+      final raster = await PokiCanvasPainter.rasterizeInkRgba(
+        strokes: controller.strokes,
+        paperWidth: 500,
+        paperHeight: 500,
+      );
+      expect(raster, isNotNull);
+
+      final insideFill = controller.fillFromRgba(
+        worldPoint: const Offset(250, 250),
+        rgba: raster!.rgba,
+        gridW: raster.width,
+        gridH: raster.height,
+        paperWidth: 500,
+        paperHeight: 500,
+      );
+      expect(insideFill, isNotNull);
+      expect(insideFill!.isBucketContour, isTrue);
+      // Çember dışına taşmamalı
+      expect(insideFill.points.any((p) => p.x < 140 || p.x > 360 || p.y < 140 || p.y > 360), isFalse);
+
+      // Recolor via RGBA render + export PNG smoke check
+      final raster2 = await PokiCanvasPainter.rasterizeInkRgba(
+        strokes: controller.strokes,
+        paperWidth: 500,
+        paperHeight: 500,
+      );
+      controller.selectedColor = const Color(0xFF56B881);
+      final recolored = controller.fillFromRgba(
+        worldPoint: const Offset(250, 250),
+        rgba: raster2!.rgba,
+        gridW: raster2.width,
+        gridH: raster2.height,
+        paperWidth: 500,
+        paperHeight: 500,
+      );
+      expect(recolored, isNotNull);
+
+      final png = await PokiCanvasPainter.renderToPngBytes(
+        strokes: controller.strokes,
+        paperStyle: CanvasPaperStyle.dots,
+        paperWidth: 500,
+        paperHeight: 500,
+        scale: 0.5,
+      );
+      expect(png, isNotNull);
+      expect(png!.sublist(0, 4), [0x89, 0x50, 0x4E, 0x47]);
+    });
+
+    testWidgets('CollapsibleToolbar shows opacity slider when bucket tool is active', (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Align(
+              alignment: Alignment.bottomCenter,
+              child: CollapsibleToolbar(
+                isExpanded: true,
+                selectedTool: DrawingTool.bucket,
+                selectedColor: const Color(0xFFE88A9A),
+                strokeWidth: 4.0,
+                opacity: 0.75,
+                paperStyle: CanvasPaperStyle.dots,
+                onToggleExpanded: (_) {},
+                onToolSelected: (_) {},
+                onColorSelected: (_) {},
+                onWidthChanged: (_) {},
+                onOpacityChanged: (_) {},
+                onPaperStyleChanged: (_) {},
+              ),
+            ),
+          ),
+        ),
+      );
+
+      expect(find.byIcon(Icons.opacity_rounded), findsOneWidget);
+      expect(find.text('%75'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
   });

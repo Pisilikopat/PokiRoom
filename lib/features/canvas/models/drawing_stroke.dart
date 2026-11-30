@@ -228,6 +228,7 @@ class DrawingStroke {
   final List<DrawingPoint> points;
 
   bool get isEraser => tool == DrawingTool.eraser;
+  bool get isBucketContour => tool == DrawingTool.bucket && strokeWidth >= 1.5;
 
   /// İki ekranda da aynı katman (z-order) sırasını garanti eden karşılaştırıcı.
   static int compareOrder(DrawingStroke a, DrawingStroke b) {

@@ -390,8 +390,10 @@ class _CollapsibleToolbarState extends State<CollapsibleToolbar> {
 
     final showPalette =
         !widget.selectedTool.isAnyEraser && !widget.selectedTool.isHand;
-    final showSliders = !widget.selectedTool.isHand;
-    final showOpacity = showPalette && !widget.selectedTool.isBucket;
+    final showWidthSlider =
+        !widget.selectedTool.isHand && !widget.selectedTool.isBucket;
+    final showOpacity = showPalette;
+    final showSliders = showWidthSlider || showOpacity;
 
     return Container(
       padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
@@ -514,8 +516,9 @@ class _CollapsibleToolbarState extends State<CollapsibleToolbar> {
 
           if (showSliders) ...[
             const SizedBox(height: 8),
-            // 3. Satır: Fırça Boyutu Slider
-            Row(
+            if (showWidthSlider)
+              // 3. Satır: Fırça Boyutu Slider
+              Row(
               children: [
                 SizedBox(
                   width: 28,
