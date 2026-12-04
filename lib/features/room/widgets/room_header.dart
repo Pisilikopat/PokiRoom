@@ -150,8 +150,14 @@ class RoomHeader extends StatelessWidget {
                         const Icon(Icons.arrow_back_ios_new_rounded, size: 20),
                     onPressed: () => Navigator.of(context).maybePop(),
                   ),
-                  _PokiPetChip(emoji: _petEmoji, streak: streak, onTap: onPetTap),
-                                    Row(
+                  Flexible(
+                    child: _PokiPetChip(
+                      emoji: _petEmoji,
+                      streak: streak,
+                      onTap: onPetTap,
+                    ),
+                  ),
+                  Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       if (onVoiceCallTap != null)
@@ -213,8 +219,6 @@ class RoomHeader extends StatelessWidget {
                           }
                         },
                         itemBuilder: (context) {
-                          final isDark =
-                              Theme.of(context).brightness == Brightness.dark;
                           return [
                             const PopupMenuItem(
                               value: 'pet',
@@ -463,13 +467,17 @@ class _QuickActionPillState extends State<_QuickActionPill>
             children: [
               const Text('🐾', style: TextStyle(fontSize: 13)),
               const SizedBox(width: 5),
-              Text(
-                widget.label,
-                style: GoogleFonts.fredoka(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
-                  color: Colors.white,
-                  letterSpacing: 0.4,
+              Flexible(
+                child: Text(
+                  widget.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: GoogleFonts.fredoka(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: Colors.white,
+                    letterSpacing: 0.4,
+                  ),
                 ),
               ),
               const SizedBox(width: 4),
@@ -498,7 +506,7 @@ class _PokiPetChip extends StatelessWidget {
       onTap: onTap,
       borderRadius: PokiRadius.all,
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         decoration: BoxDecoration(
           color: PokiColors.backgroundOf(context),
           borderRadius: PokiRadius.all,
@@ -508,12 +516,16 @@ class _PokiPetChip extends StatelessWidget {
           children: [
             Text(emoji, style: const TextStyle(fontSize: 18)),
             const SizedBox(width: 6),
-            Text(
-              '$streak gün',
-              style: Theme.of(context)
-                  .textTheme
-                  .labelLarge
-                  ?.copyWith(fontWeight: FontWeight.w800),
+            Flexible(
+              child: Text(
+                '$streak gün',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context)
+                    .textTheme
+                    .labelLarge
+                    ?.copyWith(fontWeight: FontWeight.w800),
+              ),
             ),
           ],
         ),
@@ -528,6 +540,7 @@ class _Lamp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final textColor = PokiColors.textOf(context);
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -536,13 +549,13 @@ class _Lamp extends StatelessWidget {
           width: 22,
           height: 18,
           decoration: BoxDecoration(
-            color: on ? PokiColors.lampOn : Colors.grey.shade400,
+            color: on ? PokiColors.lampOn : textColor.withValues(alpha: 0.25),
             borderRadius:
                 const BorderRadius.vertical(top: Radius.circular(12)),
             boxShadow: on
                 ? [
                     BoxShadow(
-                      color: PokiColors.lampOn.withOpacity(0.6),
+                      color: PokiColors.lampOn.withValues(alpha: 0.6),
                       blurRadius: 12,
                       spreadRadius: 3,
                     ),
@@ -550,12 +563,12 @@ class _Lamp extends StatelessWidget {
                 : null,
           ),
         ),
-        Container(width: 3, height: 14, color: PokiColors.text.withOpacity(0.4)),
+        Container(width: 3, height: 14, color: textColor.withValues(alpha: 0.4)),
         Container(
           width: 14,
           height: 4,
           decoration: BoxDecoration(
-            color: PokiColors.text.withOpacity(0.5),
+            color: textColor.withValues(alpha: 0.5),
             borderRadius: BorderRadius.circular(2),
           ),
         ),

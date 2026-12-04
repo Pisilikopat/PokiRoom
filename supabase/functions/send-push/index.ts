@@ -23,8 +23,31 @@ async function getAccessToken(clientEmail: string, privateKey: string): Promise<
   return res.token
 }
 
+function formatPushMessagePreview(raw: unknown): string {
+  const str = typeof raw === 'string' ? raw.trim() : ''
+  if (!str) return 'Yeni bir mesaj gönderdi.'
+
+  // Isırık mesajı algıla
+  if (str.startsWith('«poki_bite:') && str.endsWith('»')) {
+    return '🦷 Sana tatlı bir ısırık attı!'
+  }
+
+  // Yanıt meta JSON'unu temizle
+  const cleaned = str.replace(/\n?«poki_reply:.*?»$/s, '').trim()
+  return cleaned || 'Yeni bir mesaj gönderdi.'
+}
+
 Deno.serve(async (req) => {
   try {
+    // Opsiyonel gizli webhook anahtarı (Edge Function Secrets -> PUSH_WEBHOOK_SECRET)
+    const expectedSecret = Deno.env.get('PUSH_WEBHOOK_SECRET')
+    if (expectedSecret) {
+      const provided = req.headers.get('x-poki-webhook-secret')
+      if (provided !== expectedSecret) {
+        return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 })
+      }
+    }
+
     const payload: WebhookPayload = await req.json()
     console.log(`[PokiRoom Push] Event on table '${payload.table}', type '${payload.type}'`)
 
@@ -34,7 +57,7 @@ Deno.serve(async (req) => {
     }
     const serviceAccount = JSON.parse(serviceAccountJson)
 
-    // Supabase admin client to query user & room data
+    // Supabase admin client to verify real committed DB records & query user data
     const supabase = createClient(
       Deno.env.get('SUPABASE_URL') ?? '',
       Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? ''
@@ -46,13 +69,51 @@ Deno.serve(async (req) => {
     let route = '/'
 
     if (payload.table === 'room_notifications') {
-      const rec = payload.record
+      const reqRec = payload.record
+      if (!reqRec?.id) {
+        return new Response(JSON.stringify({ error: 'missing_record_id' }), { status: 400 })
+      }
+
+      // Sahte/dışarıdan üretilmiş istekleri engellemek için kaydı DB'den doğrula
+      const { data: rec, error: notifErr } = await supabase
+        .from('room_notifications')
+        .select('id, receiver_id, title, body, type, created_at')
+        .eq('id', reqRec.id)
+        .maybeSingle()
+
+      if (notifErr || !rec) {
+        return new Response(JSON.stringify({ error: 'notification_not_found' }), { status: 404 })
+      }
+
+      const ageMs = Date.now() - new Date(rec.created_at).getTime()
+      if (Number.isFinite(ageMs) && ageMs > 5 * 60 * 1000) {
+        return new Response(JSON.stringify({ skipped: 'stale_notification' }), { status: 200 })
+      }
+
       receiverId = rec.receiver_id
       title = rec.title || 'PokiRoom 🐾'
       body = rec.body || 'Yeni bir bildirim var!'
       route = rec.type === 'knock' ? '/empty-pocket' : '/room'
     } else if (payload.table === 'messages') {
-      const rec = payload.record
+      const reqRec = payload.record
+      if (!reqRec?.id) {
+        return new Response(JSON.stringify({ error: 'missing_record_id' }), { status: 400 })
+      }
+
+      const { data: rec, error: msgErr } = await supabase
+        .from('messages')
+        .select('id, room_id, sender_id, message_type, content, created_at')
+        .eq('id', reqRec.id)
+        .maybeSingle()
+
+      if (msgErr || !rec) {
+        return new Response(JSON.stringify({ error: 'message_not_found' }), { status: 404 })
+      }
+
+      const ageMs = Date.now() - new Date(rec.created_at).getTime()
+      if (Number.isFinite(ageMs) && ageMs > 5 * 60 * 1000) {
+        return new Response(JSON.stringify({ skipped: 'stale_message' }), { status: 200 })
+      }
 
       // Find partner in room
       const { data: room, error: roomErr } = await supabase
@@ -79,11 +140,15 @@ Deno.serve(async (req) => {
       title = `🐾 ${senderName}`
 
       if (rec.message_type === 'text') {
-        body = rec.content
+        body = formatPushMessagePreview(rec.content)
       } else if (rec.message_type === 'sticker') {
         body = '🎨 Sana bir çıkartma gönderdi!'
       } else if (rec.message_type === 'foggy') {
         body = '✨ Gizemli bir buğulu mesaj gönderdi!'
+      } else if (rec.message_type === 'voice') {
+        body = '🎙️ Sana bir sesli mesaj gönderdi!'
+      } else if (rec.message_type === 'call') {
+        body = '📞 Seni sesli arıyor!'
       } else {
         body = 'Yeni bir mesaj gönderdi.'
       }

@@ -1,6 +1,7 @@
 // lib/features/room/widgets/message_input.dart
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -18,6 +19,7 @@ class MessageInput extends StatefulWidget {
     this.replyInfo,
     this.onCancelReply,
     this.focusNode,
+    this.isInCall = false,
   });
 
   final void Function(String text) onSend;
@@ -31,6 +33,7 @@ class MessageInput extends StatefulWidget {
   final PokiReplyInfo? replyInfo;
   final VoidCallback? onCancelReply;
   final FocusNode? focusNode;
+  final bool isInCall;
 
   @override
   State<MessageInput> createState() => _MessageInputState();
@@ -41,7 +44,15 @@ class _MessageInputState extends State<MessageInput> {
   final _recorder = VoiceRecorderService();
   Timer? _typingTimer;
 
+  bool _canSend = false;
   bool _isDraggingCancel = false;
+  bool _isSendingVoice = false;
+
+  bool get _isDesktopLike =>
+      kIsWeb ||
+      defaultTargetPlatform == TargetPlatform.windows ||
+      defaultTargetPlatform == TargetPlatform.macOS ||
+      defaultTargetPlatform == TargetPlatform.linux;
 
   @override
   void dispose() {
@@ -52,8 +63,11 @@ class _MessageInputState extends State<MessageInput> {
   }
 
   void _onChanged(String value) {
-    setState(() {});
-    if (value.trim().isEmpty) {
+    final trimmedNotEmpty = value.trim().isNotEmpty;
+    if (trimmedNotEmpty != _canSend) {
+      setState(() => _canSend = trimmedNotEmpty);
+    }
+    if (!trimmedNotEmpty) {
       _typingTimer?.cancel();
       widget.onTypingChanged(false);
       return;
@@ -73,42 +87,59 @@ class _MessageInputState extends State<MessageInput> {
     widget.onTypingChanged(false);
     widget.onSend(text);
     _controller.clear();
-    setState(() {});
+    setState(() => _canSend = false);
   }
 
-  Future<void> _startVoiceRecord() async {
-    HapticFeedback.mediumImpact();
-    final ok = await _recorder.startRecording();
-    if (!ok && mounted) {
-      ScaffoldMessenger.of(context).clearSnackBars();
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Mikrofon izni gerekli veya ses kaydedilemedi 🎙️🐾'),
-          duration: Duration(seconds: 2),
+  void _showSnack(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(msg),
+          duration: const Duration(milliseconds: 1600),
           behavior: SnackBarBehavior.floating,
         ),
       );
+  }
+
+  Future<void> _startVoiceRecord() async {
+    if (widget.isInCall) {
+      _showSnack('Sesli arama sırasında ses kaydı alınamaz 📞🐾');
+      return;
+    }
+    HapticFeedback.mediumImpact();
+    final ok = await _recorder.startRecording();
+    if (!ok && mounted) {
+      _showSnack('Mikrofon izni gerekli veya ses kaydedilemedi 🎙️🐾');
     }
   }
 
   Future<void> _stopAndSendVoiceRecord() async {
+    if (_isSendingVoice) return;
+    _isSendingVoice = true;
     HapticFeedback.lightImpact();
-    final result = await _recorder.stopRecording();
-    if (result != null) {
-      widget.onSendVoice?.call(result);
+    try {
+      final result = await _recorder.stopRecording();
+      if (!mounted) return;
+      if (result != null) {
+        widget.onSendVoice?.call(result);
+      }
+      setState(() => _isDraggingCancel = false);
+    } finally {
+      _isSendingVoice = false;
     }
-    setState(() => _isDraggingCancel = false);
   }
 
   Future<void> _cancelVoiceRecord() async {
     HapticFeedback.selectionClick();
     await _recorder.cancelRecording();
+    if (!mounted) return;
     setState(() => _isDraggingCancel = false);
   }
 
   @override
   Widget build(BuildContext context) {
-    final canSend = _controller.text.trim().isNotEmpty;
     final reply = widget.replyInfo;
     final textTheme = Theme.of(context).textTheme;
 
@@ -134,12 +165,16 @@ class _MessageInputState extends State<MessageInput> {
                     color: PokiColors.primaryButtonOf(context),
                     width: 4,
                   ),
-                  top: BorderSide(color: Colors.black.withOpacity(0.05)),
-                  right: BorderSide(color: Colors.black.withOpacity(0.05)),
+                  top: BorderSide(
+                    color: PokiColors.textOf(context).withValues(alpha: 0.08),
+                  ),
+                  right: BorderSide(
+                    color: PokiColors.textOf(context).withValues(alpha: 0.08),
+                  ),
                 ),
                 boxShadow: [
                   BoxShadow(
-                    color: Colors.black.withOpacity(0.04),
+                    color: Colors.black.withValues(alpha: 0.04),
                     blurRadius: 4,
                     offset: const Offset(0, -2),
                   ),
@@ -171,7 +206,8 @@ class _MessageInputState extends State<MessageInput> {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: textTheme.bodySmall?.copyWith(
-                            color: PokiColors.textOf(context).withOpacity(0.7),
+                            color:
+                                PokiColors.textOf(context).withValues(alpha: 0.7),
                           ),
                         ),
                       ],
@@ -208,21 +244,36 @@ class _MessageInputState extends State<MessageInput> {
                         onPressed: widget.onOpenMenu,
                       ),
                       Expanded(
-                        child: TextField(
-                          controller: _controller,
-                          focusNode: widget.focusNode,
-                          onChanged: _onChanged,
-                          minLines: 1,
-                          maxLines: 4,
-                          maxLength: 1000,
-                          buildCounter: (_,
-                                  {required currentLength,
-                                  required isFocused,
-                                  maxLength}) =>
-                              null,
-                          textCapitalization: TextCapitalization.sentences,
-                          decoration: const InputDecoration(
-                              hintText: 'Bir şeyler fısılda...'),
+                        child: Focus(
+                          onKeyEvent: _isDesktopLike
+                              ? (_, event) {
+                                  if (event is KeyDownEvent &&
+                                      event.logicalKey ==
+                                          LogicalKeyboardKey.enter &&
+                                      !HardwareKeyboard
+                                          .instance.isShiftPressed) {
+                                    _send();
+                                    return KeyEventResult.handled;
+                                  }
+                                  return KeyEventResult.ignored;
+                                }
+                              : null,
+                          child: TextField(
+                            controller: _controller,
+                            focusNode: widget.focusNode,
+                            onChanged: _onChanged,
+                            minLines: 1,
+                            maxLines: 4,
+                            maxLength: 1000,
+                            buildCounter: (_,
+                                    {required currentLength,
+                                    required isFocused,
+                                    maxLength}) =>
+                                null,
+                            textCapitalization: TextCapitalization.sentences,
+                            decoration: const InputDecoration(
+                                hintText: 'Bir şeyler fısılda...'),
+                          ),
                         ),
                       ),
                     ] else ...[
@@ -238,8 +289,8 @@ class _MessageInputState extends State<MessageInput> {
 
                     const SizedBox(width: 8),
 
-                    // Sağ Buton: Metin varsa Gönder / Yoksa Mikrofon
-                    if (canSend)
+                    // Sağ Buton: Metin varsa Gönder / Yoksa sabit kalan GestureDetector (uzun basma sökülmez!)
+                    if (_canSend && !isRecording)
                       Material(
                         color: PokiColors.primaryButtonOf(context),
                         shape: const CircleBorder(),
@@ -253,27 +304,11 @@ class _MessageInputState extends State<MessageInput> {
                           ),
                         ),
                       )
-                    else if (isRecording)
-                      // Kayıt modundayken gönderme butonu
-                      Material(
-                        color: const Color(0xFF4CAF50),
-                        shape: const CircleBorder(),
-                        elevation: 2,
-                        child: InkWell(
-                          customBorder: const CircleBorder(),
-                          onTap: _stopAndSendVoiceRecord,
-                          child: const Padding(
-                            padding: EdgeInsets.all(13),
-                            child: Icon(Icons.arrow_upward_rounded,
-                                color: Colors.white, size: 24),
-                          ),
-                        ),
-                      )
                     else
-                      // Mikrofon butonu (Basılı tut kaydet / Kilitle)
                       GestureDetector(
                         onLongPressStart: (_) => _startVoiceRecord(),
                         onLongPressMoveUpdate: (details) {
+                          if (!_recorder.state.value.isRecording) return;
                           if (details.offsetFromOrigin.dx < -70) {
                             if (!_isDraggingCancel) {
                               setState(() => _isDraggingCancel = true);
@@ -282,41 +317,52 @@ class _MessageInputState extends State<MessageInput> {
                           } else if (details.offsetFromOrigin.dy < -50) {
                             _recorder.lockRecording();
                             HapticFeedback.mediumImpact();
-                          } else {
-                            if (_isDraggingCancel) {
-                              setState(() => _isDraggingCancel = false);
-                            }
+                          } else if (_isDraggingCancel) {
+                            setState(() => _isDraggingCancel = false);
                           }
                         },
-                        onLongPressEnd: (details) {
+                        onLongPressEnd: (_) {
+                          if (!isRecording) return;
                           if (_isDraggingCancel) {
                             _cancelVoiceRecord();
                           } else if (!_recorder.state.value.isLocked) {
                             _stopAndSendVoiceRecord();
                           }
                         },
+                        onLongPressCancel: () {
+                          if (isRecording && !_recorder.state.value.isLocked) {
+                            _cancelVoiceRecord();
+                          }
+                        },
                         onTap: () {
-                          ScaffoldMessenger.of(context).clearSnackBars();
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(
-                              content: Text(
-                                  'Sesli mesaj göndermek için basılı tut 🎙️🐾'),
-                              duration: Duration(milliseconds: 1400),
-                              behavior: SnackBarBehavior.floating,
-                            ),
-                          );
+                          if (recState.isLocked || isRecording) {
+                            _stopAndSendVoiceRecord();
+                          } else {
+                            _showSnack(
+                              'Sesli mesaj göndermek için basılı tut 🎙️🐾',
+                            );
+                          }
                         },
                         child: Material(
-                          color: PokiColors.primaryButtonOf(context),
+                          color: isRecording
+                              ? (_isDraggingCancel
+                                  ? const Color(0xFFE53935)
+                                  : const Color(0xFF4CAF50))
+                              : PokiColors.primaryButtonOf(context),
                           shape: const CircleBorder(),
-                          elevation: 1,
-                          child: Container(
-                            padding: const EdgeInsets.all(13),
+                          elevation: isRecording ? 3 : 1,
+                          child: AnimatedContainer(
+                            duration: const Duration(milliseconds: 120),
+                            padding: EdgeInsets.all(isRecording ? 14 : 13),
                             decoration: const BoxDecoration(
                               shape: BoxShape.circle,
                             ),
-                            child: const Icon(
-                              Icons.mic_rounded,
+                            child: Icon(
+                              recState.isLocked
+                                  ? Icons.arrow_upward_rounded
+                                  : (_isDraggingCancel
+                                      ? Icons.close_rounded
+                                      : Icons.mic_rounded),
                               color: Colors.white,
                               size: 23,
                             ),
@@ -371,26 +417,28 @@ class _RecordingBarState extends State<_RecordingBar>
   @override
   Widget build(BuildContext context) {
     final textTheme = Theme.of(context).textTheme;
+    final isDark = PokiColors.isDark(context);
 
     return Container(
       height: 48,
       padding: const EdgeInsets.symmetric(horizontal: 14),
       decoration: BoxDecoration(
         color: widget.isCanceling
-            ? Colors.red.shade50
+            ? (isDark
+                ? const Color(0xFF3E1F23)
+                : Colors.red.shade50)
             : PokiColors.surfaceOf(context),
         borderRadius: BorderRadius.circular(24),
         border: Border.all(
           color: widget.isCanceling
               ? Colors.red.shade300
-              : PokiColors.primaryButtonOf(context).withOpacity(0.35),
+              : PokiColors.primaryButtonOf(context).withValues(alpha: 0.35),
           width: 1.5,
         ),
         boxShadow: PokiShadows.softOf(context),
       ),
       child: Row(
         children: [
-          // Kırmızı Yanıp Sönen Kayıt Noktası
           FadeTransition(
             opacity: _pulseController,
             child: Container(
@@ -404,45 +452,38 @@ class _RecordingBarState extends State<_RecordingBar>
           ),
           const SizedBox(width: 8),
 
-          // Sayaç (0:04)
           Text(
             widget.state.formattedDuration,
             style: textTheme.labelLarge?.copyWith(
               fontWeight: FontWeight.w800,
               color: widget.isCanceling
-                  ? Colors.red.shade700
+                  ? (isDark ? Colors.red.shade200 : Colors.red.shade700)
                   : PokiColors.textOf(context),
             ),
           ),
 
-          const SizedBox(width: 12),
+          const SizedBox(width: 10),
 
-          // Canlı ses seviyesi dalgalanması
           Expanded(
-            child: widget.isCanceling
-                ? Text(
-                    'İptal ediliyor...',
-                    style: textTheme.bodySmall?.copyWith(
-                      color: Colors.red.shade700,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  )
-                : Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Text(
-                        widget.state.isLocked
-                            ? 'Kaydediliyor 🎙️'
-                            : '◀ İptal için kaydır 🐾',
-                        style: textTheme.labelSmall?.copyWith(
-                          color: PokiColors.textOf(context).withOpacity(0.6),
-                        ),
-                      ),
-                    ],
-                  ),
+            child: Text(
+              widget.isCanceling
+                  ? 'İptal ediliyor...'
+                  : (widget.state.isLocked
+                      ? 'Kaydediliyor 🎙️'
+                      : '◀ İptal • ▲ Kilitle'),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+              style: textTheme.labelSmall?.copyWith(
+                fontWeight:
+                    widget.isCanceling ? FontWeight.bold : FontWeight.w500,
+                color: widget.isCanceling
+                    ? (isDark ? Colors.red.shade200 : Colors.red.shade700)
+                    : PokiColors.textOf(context).withValues(alpha: 0.65),
+              ),
+            ),
           ),
 
-          // Çöp Kutusu (İptal Butonu)
           IconButton(
             icon: Icon(
               Icons.delete_outline_rounded,

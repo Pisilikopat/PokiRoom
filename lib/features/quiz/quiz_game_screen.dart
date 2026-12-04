@@ -51,6 +51,7 @@ class _QuizGameScreenState extends State<QuizGameScreen> {
   StreamSubscription<void>? _abandonSub;
   bool _abandonDialogShown = false;
   bool _showHeartsBurst = false;
+  bool _navigated = false;
   int? _lastBurstRound;
 
   @override
@@ -74,13 +75,39 @@ class _QuizGameScreenState extends State<QuizGameScreen> {
       starter: widget.isHost ? QuizSide.me : QuizSide.partner,
       sync: _sync,
     );
+    _controller.addListener(_onControllerChanged);
     RoomPresence.current?.setActivity(
       widget.isHost ? PokiActivity.inQuizWaiting : PokiActivity.inQuizPlaying,
     );
   }
 
+  void _onControllerChanged() {
+    if (!mounted) return;
+    final eng = _controller.engine;
+    if (eng.phase == QuizPhase.finished && !_navigated) {
+      _navigated = true;
+      _sync?.sendFinish();
+      WidgetsBinding.instance.addPostFrameCallback((_) => _navigate());
+    } else if (eng.phase == QuizPhase.revealed) {
+      final rec = eng.lastRecord;
+      if (rec != null &&
+          rec.matched &&
+          eng.mode == QuizMode.telepathy &&
+          _lastBurstRound != eng.index) {
+        _lastBurstRound = eng.index;
+        HapticFeedback.mediumImpact();
+        setState(() => _showHeartsBurst = true);
+      }
+    }
+  }
+
   void _onPartnerLeft() {
-    if (!mounted || _abandonDialogShown) return;
+    if (!mounted ||
+        _abandonDialogShown ||
+        _navigated ||
+        _controller.engine.phase == QuizPhase.finished) {
+      return;
+    }
     _abandonDialogShown = true;
     HapticFeedback.heavyImpact();
 
@@ -147,7 +174,7 @@ class _QuizGameScreenState extends State<QuizGameScreen> {
           children: [
             Text('🐾', style: TextStyle(fontSize: 24)),
             SizedBox(width: 8),
-            Text('Oyundan Çıkılsın mı?'),
+            Expanded(child: Text('Oyundan Çıkılsın mı?')),
           ],
         ),
         content: const Text(
@@ -230,6 +257,7 @@ class _QuizGameScreenState extends State<QuizGameScreen> {
   @override
   void dispose() {
     RoomPresence.current?.setActivity(PokiActivity.chatting);
+    _controller.removeListener(_onControllerChanged);
     _abandonSub?.cancel();
     _controller.dispose();
     super.dispose();
@@ -271,11 +299,6 @@ class _QuizGameScreenState extends State<QuizGameScreen> {
         }
         return OptionVisual.idle;
       }
-    }
-
-    if (eng.hasLocked(QuizSide.partner) && !eng.hasLocked(QuizSide.me)) {
-      if (mySelection == i) return OptionVisual.selected;
-      return OptionVisual.fogged;
     }
 
     if (eng.hasLocked(QuizSide.me)) {
@@ -362,8 +385,11 @@ class _QuizGameScreenState extends State<QuizGameScreen> {
   }
 
   void _navigate() {
+    if (!mounted) return;
     final result = _controller.engine.result;
     if (result == null) return;
+    _navigated = true;
+    _sync?.markGameFinished();
     Navigator.of(context).pushReplacement(
       MaterialPageRoute<void>(
         builder: (_) => QuizResultScreen(
@@ -381,22 +407,6 @@ class _QuizGameScreenState extends State<QuizGameScreen> {
       listenable: _controller,
       builder: (context, _) {
         final eng = _controller.engine;
-        final phase = eng.phase;
-
-        if (phase == QuizPhase.finished) {
-          WidgetsBinding.instance.addPostFrameCallback((_) => _navigate());
-        }
-
-        if (phase == QuizPhase.revealed) {
-          final rec = eng.lastRecord;
-          if (rec != null && rec.matched && eng.mode == QuizMode.telepathy) {
-            if (_lastBurstRound != eng.index) {
-              _lastBurstRound = eng.index;
-              _showHeartsBurst = true;
-              HapticFeedback.mediumImpact();
-            }
-          }
-        }
 
         final question = eng.question;
         final canAct = eng.canAct(QuizSide.me);
@@ -517,14 +527,19 @@ class _ScoreBar extends StatelessWidget {
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          Text(
-            isMind
-                ? '🐾 ${eng.patiPoints} Pati Puanı'
-                : eng.mode == QuizMode.telepathy
-                    ? '🧠✨ ${eng.matchesSoFar} Frekans · 😹 ${eng.opposesSoFar} Kaçış'
-                    : '💖 ${eng.matchesSoFar} Ruh İkizi · 🐱 ${eng.opposesSoFar} Zıt',
-            style: QuizPalette.subtitle(context),
+          Flexible(
+            child: Text(
+              isMind
+                  ? '🐾 ${eng.patiPoints} Pati Puanı'
+                  : eng.mode == QuizMode.telepathy
+                      ? '🧠✨ ${eng.matchesSoFar} Frekans · 😹 ${eng.opposesSoFar} Kaçış'
+                      : '💖 ${eng.matchesSoFar} Ruh İkizi · 🐱 ${eng.opposesSoFar} Zıt',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: QuizPalette.subtitle(context),
+            ),
           ),
+          const SizedBox(width: 8),
           Text(
             '${eng.index + 1} / ${eng.total}',
             style: QuizPalette.caption(context),

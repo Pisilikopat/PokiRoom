@@ -7,7 +7,6 @@ import '../../core/theme/poki_theme.dart';
 import '../../data/services/game_lobby_service.dart';
 import '../../data/services/room_presence.dart';
 import '../../shared/widgets/poki_card.dart';
-import '../puzzle/models/puzzle_config.dart';
 import '../puzzle/puzzle_game_screen.dart';
 import '../puzzle/puzzle_setup_screen.dart';
 import '../quiz/logic/quiz_deck.dart';
@@ -151,6 +150,7 @@ class _GamesHubScreenState extends State<GamesHubScreen> {
         builder: (_) => PuzzleGameScreen(
           roomId: widget.roomId,
           config: invite.config,
+          isHost: false,
         ),
       ),
     );
@@ -354,7 +354,8 @@ class _GamesHubScreenState extends State<GamesHubScreen> {
                   subtitle:
                       'Tatlı kedi resimlerini veya özel bir anınızı birlikte birleştirin.',
                   buttonLabel: 'Puzzle Başlat',
-                  color: PokiColors.incomingBubble.withOpacity(0.5),
+                  color:
+                      PokiColors.incomingBubbleOf(context).withValues(alpha: 0.5),
                   onTap: _openPuzzleSetup,
                 ),
 
@@ -493,16 +494,19 @@ class _ActivePuzzleInviteCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final textTheme = Theme.of(context).textTheme;
     final d = invite.config.difficulty;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-        color: const Color(0xFFFFF3E0),
+        color: isDark
+            ? PokiColors.surfaceOf(context)
+            : const Color(0xFFFFF3E0),
         borderRadius: BorderRadius.circular(20),
         border: Border.all(color: const Color(0xFFFFB74D), width: 1.5),
         boxShadow: [
           BoxShadow(
-            color: Colors.orange.withOpacity(0.12),
+            color: Colors.orange.withValues(alpha: 0.12),
             blurRadius: 12,
             offset: const Offset(0, 4),
           ),
@@ -595,10 +599,14 @@ class _GameLauncherCard extends StatelessWidget {
             children: [
               Text(emoji, style: const TextStyle(fontSize: 32)),
               const SizedBox(width: 12),
-              Text(
-                title,
-                style: textTheme.titleMedium?.copyWith(
-                  fontWeight: FontWeight.w800,
+              Flexible(
+                child: Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w800,
+                  ),
                 ),
               ),
               const SizedBox(width: 8),
@@ -657,16 +665,19 @@ class _ActiveCanvasInviteCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final textTheme = Theme.of(context).textTheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-        color: const Color(0xFFFCE4EC),
+        color: isDark
+            ? PokiColors.surfaceOf(context)
+            : const Color(0xFFFCE4EC),
         borderRadius: BorderRadius.circular(20),
         border: Border.all(color: const Color(0xFFF48FB1), width: 1.5),
         boxShadow: [
           BoxShadow(
-            color: Colors.pink.withOpacity(0.12),
+            color: Colors.pink.withValues(alpha: 0.12),
             blurRadius: 12,
             offset: const Offset(0, 4),
           ),
@@ -680,7 +691,7 @@ class _ActiveCanvasInviteCard extends StatelessWidget {
               Container(
                 padding: const EdgeInsets.all(8),
                 decoration: BoxDecoration(
-                  color: Colors.white,
+                  color: isDark ? PokiColors.backgroundOf(context) : Colors.white,
                   borderRadius: BorderRadius.circular(12),
                 ),
                 child: const Text('🎨', style: TextStyle(fontSize: 24)),
@@ -694,13 +705,15 @@ class _ActiveCanvasInviteCard extends StatelessWidget {
                       'İki Pati Bir Tuval Daveti',
                       style: textTheme.titleSmall?.copyWith(
                         fontWeight: FontWeight.w800,
-                        color: const Color(0xFFC2185B),
+                        color: isDark
+                            ? const Color(0xFFF48FB1)
+                            : const Color(0xFFC2185B),
                       ),
                     ),
                     Text(
                       '${invite.hostNickname} seni birlikte resim çizmeye bekliyor!',
                       style: textTheme.bodySmall?.copyWith(
-                        color: PokiColors.textOf(context).withOpacity(0.7),
+                        color: PokiColors.textOf(context).withValues(alpha: 0.75),
                       ),
                     ),
                   ],
@@ -743,15 +756,18 @@ class _ActiveCanvasLiveCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-        color: const Color(0xFFFFF0F3),
+        color: isDark
+            ? PokiColors.surfaceOf(context)
+            : const Color(0xFFFFF0F3),
         borderRadius: BorderRadius.circular(20),
         border: Border.all(color: const Color(0xFFE88A9A), width: 2),
         boxShadow: [
           BoxShadow(
-            color: const Color(0xFFE88A9A).withOpacity(0.2),
+            color: const Color(0xFFE88A9A).withValues(alpha: 0.2),
             blurRadius: 12,
             offset: const Offset(0, 4),
           ),
@@ -767,16 +783,21 @@ class _ActiveCanvasLiveCard extends StatelessWidget {
               children: [
                 Row(
                   children: [
-                    Text(
-                      'İki Pati Bir Tuval',
-                      style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                            fontWeight: FontWeight.w800,
-                            color: const Color(0xFF4A403A),
-                          ),
+                    Flexible(
+                      child: Text(
+                        'İki Pati Bir Tuval',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                              fontWeight: FontWeight.w800,
+                              color: PokiColors.textOf(context),
+                            ),
+                      ),
                     ),
                     const SizedBox(width: 6),
                     Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 6, vertical: 2),
                       decoration: BoxDecoration(
                         color: Colors.green.shade600,
                         borderRadius: BorderRadius.circular(8),
@@ -796,12 +817,13 @@ class _ActiveCanvasLiveCard extends StatelessWidget {
                 Text(
                   '$partnerNickname şu an tuvalde çiziyor!',
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        color: const Color(0xFF7A6B63),
+                        color: PokiColors.textOf(context).withValues(alpha: 0.72),
                       ),
                 ),
               ],
             ),
           ),
+          const SizedBox(width: 8),
           ElevatedButton(
             style: ElevatedButton.styleFrom(
               backgroundColor: const Color(0xFFE88A9A),

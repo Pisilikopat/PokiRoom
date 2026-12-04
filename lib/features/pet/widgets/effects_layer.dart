@@ -81,7 +81,26 @@ class _EffectsLayerState extends State<EffectsLayer>
   @override
   void initState() {
     super.initState();
-    _ticker = createTicker(_onTick)..start();
+    _ticker = createTicker(_onTick);
+    _syncTicker();
+  }
+
+  bool get _needsAnimation =>
+      widget.isSleeping ||
+      widget.speechBubble != null ||
+      _ps.isNotEmpty ||
+      _time < _heartUntil ||
+      _time < _sparkUntil;
+
+  void _syncTicker() {
+    if (_needsAnimation) {
+      if (!_ticker.isActive) {
+        _lastElapsed = 0;
+        _ticker.start();
+      }
+    } else if (_ticker.isActive) {
+      _ticker.stop();
+    }
   }
 
   @override
@@ -109,6 +128,7 @@ class _EffectsLayerState extends State<EffectsLayer>
         _spawn(heart: false);
       }
     }
+    _syncTicker();
   }
 
   @override
@@ -148,7 +168,7 @@ class _EffectsLayerState extends State<EffectsLayer>
 
   void _onTick(Duration elapsed) {
     final e = elapsed.inMicroseconds / 1e6;
-    var dt = e - _lastElapsed;
+    var dt = _lastElapsed == 0 ? 0.016 : (e - _lastElapsed);
     _lastElapsed = e;
     if (dt < 0) dt = 0;
     if (dt > 0.1) dt = 0.1;
@@ -171,6 +191,9 @@ class _EffectsLayerState extends State<EffectsLayer>
 
     _ps.removeWhere((p) => _time - p.birth > p.life);
     _clock.value = _time;
+    if (!_needsAnimation) {
+      _ticker.stop();
+    }
   }
 
   void _showFullNoteDialog(BuildContext context, String note) {

@@ -70,7 +70,7 @@ class MemoryCard extends StatelessWidget {
                 child: Container(
                   padding: const EdgeInsets.all(10),
                   decoration: BoxDecoration(
-                    color: isDark ? PokiColors.darkBackground : PokiColors.surface,
+                    color: PokiColors.backgroundOf(context),
                     borderRadius: BorderRadius.circular(14),
                   ),
                   child: memory.stickerId == null
@@ -156,7 +156,7 @@ class _Pin extends StatelessWidget {
         shape: BoxShape.circle,
         boxShadow: [
           BoxShadow(
-            color: PokiColors.text.withOpacity(0.3),
+            color: PokiColors.textOf(context).withValues(alpha: 0.3),
             blurRadius: 4,
             offset: const Offset(1, 3),
           ),

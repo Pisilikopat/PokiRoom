@@ -36,6 +36,7 @@ class _QuizLobbyScreenState extends State<QuizLobbyScreen> {
   QuizRoundLength _length = QuizRoundLength.short;
   final List<QuizQuestion> _custom = [];
   bool _starting = false;
+  bool _navigatingToGame = false;
 
   @override
   void initState() {
@@ -46,7 +47,9 @@ class _QuizLobbyScreenState extends State<QuizLobbyScreen> {
 
   @override
   void dispose() {
-    RoomPresence.current?.setActivity(PokiActivity.chatting);
+    if (!_navigatingToGame) {
+      RoomPresence.current?.setActivity(PokiActivity.chatting);
+    }
     super.dispose();
   }
 
@@ -123,6 +126,7 @@ class _QuizLobbyScreenState extends State<QuizLobbyScreen> {
     } catch (_) {}
 
     if (!mounted) return;
+    _navigatingToGame = true;
     setState(() => _starting = false);
 
     Navigator.of(context).pushReplacement(

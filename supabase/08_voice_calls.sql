@@ -34,9 +34,13 @@ CREATE POLICY "call_sessions_insert" ON call_sessions
   FOR INSERT WITH CHECK (
     auth.uid() = caller_id
     AND EXISTS (
-      SELECT 1 FROM rooms
-      WHERE id = room_id
-        AND (user1_id = auth.uid() OR user2_id = auth.uid())
+      SELECT 1 FROM rooms r
+      WHERE r.id = room_id
+        AND r.is_active
+        AND (
+          (r.user1_id = auth.uid() AND r.user2_id = callee_id)
+          OR (r.user2_id = auth.uid() AND r.user1_id = callee_id)
+        )
     )
   );
 
@@ -45,14 +49,14 @@ CREATE POLICY "call_sessions_update" ON call_sessions
     auth.uid() = caller_id OR auth.uid() = callee_id
   );
 
--- messages tablosuna 'call' type ekle (eğer zaten yoksa)
+-- messages tablosuna 'call' message_type ekle (eğer zaten yoksa)
 DO $$
 BEGIN
   -- mevcut check kısıtlamasını kaldır
   ALTER TABLE messages DROP CONSTRAINT IF EXISTS messages_type_check;
   -- yeni genişletilmiş kısıtlamayı ekle
   ALTER TABLE messages ADD CONSTRAINT messages_type_check
-    CHECK (type IN ('text', 'foggy', 'doodle', 'time_capsule', 'sticker', 'voice', 'call'));
+    CHECK (message_type IN ('text', 'foggy', 'doodle', 'time_capsule', 'sticker', 'voice', 'call'));
 EXCEPTION
   WHEN others THEN NULL;
 END;

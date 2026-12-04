@@ -1,4 +1,3 @@
-import '../canvas/poki_canvas_screen.dart';
 // lib/features/room/poki_room_screen.dart
 import 'dart:async';
 
@@ -18,22 +17,24 @@ import '../../data/repositories/notification_repository.dart';
 import '../../data/repositories/room_repository.dart';
 import '../../data/repositories/user_repository.dart';
 import '../../data/repositories/voice_repository.dart';
-import 'screens/voice_call_screen.dart';
-import '../pet/pet_screen.dart';
-import 'services/call_signaling_service.dart';
-import 'services/voice_recorder_service.dart';
 import '../../data/services/game_lobby_service.dart';
+import '../../data/services/notification_center.dart';
 import '../../data/services/room_presence.dart';
 import '../arcade/games_hub_screen.dart';
+import '../canvas/poki_canvas_screen.dart';
 import '../memories/memories_screen.dart';
+import '../notifications/notification_router.dart';
+import '../pet/pet_screen.dart';
 import '../puzzle/puzzle_game_screen.dart';
-import '../puzzle/puzzle_setup_screen.dart';
 import '../quiz/logic/quiz_deck.dart';
 import '../quiz/quiz_game_screen.dart';
 import '../quiz/quiz_lobby_screen.dart';
 import '../workshop/doodle_studio_screen.dart';
 import '../workshop/live_doodle_screen.dart';
 import '../workshop/widgets/sticker_picker_sheet.dart';
+import 'screens/voice_call_screen.dart';
+import 'services/call_signaling_service.dart';
+import 'services/voice_recorder_service.dart';
 import 'widgets/bite_overlay.dart';
 import 'widgets/chat_search_bar.dart';
 import 'widgets/foggy_compose_sheet.dart';
@@ -60,13 +61,15 @@ class PokiRoomScreen extends StatefulWidget {
 class _PokiRoomScreenState extends State<PokiRoomScreen>
     with WidgetsBindingObserver {
   static const _pokeCooldown = Duration(seconds: 3);
+  static const _biteCooldown = Duration(milliseconds: 1200);
 
   final _users = UserRepository();
   final _rooms = RoomRepository();
   final _messages = MessageRepository();
   final _memories = MemoryRepository();
 
-  String get _myId => Supabase.instance.client.auth.currentUser!.id;
+  String? get _myIdOrNull => Supabase.instance.client.auth.currentUser?.id;
+  String get _myId => _myIdOrNull ?? '';
 
   PokiUser? _me;
   PokiUser? _partner;
@@ -82,6 +85,7 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
   final List<PokiMessage> _olderMessages = [];
   bool _loadingOlder = false;
   bool _hasMoreOlder = true;
+  bool _hasMoreOlderInitialized = false;
 
   // Arama & Filtreleme durumu
   bool _isSearchActive = false;
@@ -92,6 +96,8 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
   String? _highlightedMessageId;
   Timer? _highlightTimer;
   Timer? _searchDebounceTimer;
+  int _searchSeq = 0;
+  int _scrollSeq = 0;
   final Map<String, GlobalKey> _messageKeys = {};
 
   final List<StreamSubscription<dynamic>> _subs = [];
@@ -109,6 +115,7 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
   VoidCallback? _toastOnTap;
   Timer? _toastTimer;
   DateTime? _lastPokeSent;
+  DateTime? _lastBiteSent;
   PokiMessage? _replyingTo;
   final FocusNode _inputFocusNode = FocusNode();
 
@@ -117,11 +124,14 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
   StreamSubscription<IncomingCallEvent>? _incomingCallSub;
   StreamSubscription<CallEndReason>? _callEndedSub;
   bool _callScreenOpen = false;
+  bool _incomingSheetOpen = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    NotificationCenter.instance.isChatVisible = true;
+    NotificationRouter.isChatScreenOpen = true;
     _scrollController = ScrollController();
     _scrollController.addListener(_onScroll);
     _init();
@@ -134,6 +144,8 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    NotificationCenter.instance.isChatVisible = false;
+    NotificationRouter.isChatScreenOpen = false;
     _toastTimer?.cancel();
     _highlightTimer?.cancel();
     _searchDebounceTimer?.cancel();
@@ -147,7 +159,9 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
     _callEndedSub?.cancel();
     _callSignaling?.dispose();
     _presence?.removeListener(_onPresenceChanged);
-    _presence?.setActivity(PokiActivity.inApp);
+    if (RoomPresence.current == _presence) {
+      _presence?.setActivity(PokiActivity.inApp);
+    }
     super.dispose();
   }
 
@@ -157,28 +171,49 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
 
   Future<void> _init() async {
     try {
+      final myId = _myIdOrNull;
+      if (myId == null) {
+        if (mounted) {
+          setState(() {
+            _loading = false;
+            _error = 'Oturum bulunamadı, lütfen tekrar giriş yapın 🐾';
+          });
+        }
+        return;
+      }
+
       final room = await _rooms.fetchRoom(widget.roomId);
-      final partnerId = room.partnerOf(_myId);
+      final partnerId = room.partnerOf(myId);
       final me = await _users.fetchMe();
       final partner = await _users.fetchUser(partnerId);
       if (!mounted) return;
 
       final presence = RoomPresence.ensure(
         roomId: widget.roomId,
-        myId: _myId,
+        myId: myId,
         partnerId: partnerId,
       );
+      presence.removeListener(_onPresenceChanged);
       presence.addListener(_onPresenceChanged);
       presence.join();
       presence.setActivity(PokiActivity.chatting);
 
+      NotificationCenter.instance.bindRoom(
+        widget.roomId,
+        partnerNickname: partner.nickname,
+      );
+
       // Sesli arama servisini başlat
       final signaling = CallSignalingService(
         roomId: widget.roomId,
-        myId: _myId,
+        myId: myId,
         partnerId: partnerId,
       );
       await signaling.init();
+      if (!mounted) {
+        signaling.dispose();
+        return;
+      }
 
       _incomingCallSub = signaling.onIncomingCall.listen(_onIncomingCall);
       _callEndedSub = signaling.onCallEnded.listen(_onCallEnded);
@@ -203,6 +238,20 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
       _listen(_users.watchUser(partnerId), (u) => _setState(() => _partner = u));
       _listen(_rooms.watchRoom(widget.roomId), (r) => _setState(() => _room = r));
       _listen(_messages.watchMessages(widget.roomId, limit: 40), (list) {
+        if (!mounted) return;
+        final liveIds = {for (final m in list) m.id};
+        // Canlı 40 mesajlık pencereden düşen eski mesajları arşivde tut.
+        final dropped =
+            _streamMessages.where((m) => !liveIds.contains(m.id)).toList();
+        if (dropped.isNotEmpty) {
+          _mergeOlder(dropped);
+        }
+        if (!_hasMoreOlderInitialized) {
+          _hasMoreOlderInitialized = true;
+          if (list.length < 40 && _olderMessages.isEmpty) {
+            _hasMoreOlder = false;
+          }
+        }
         _streamMessages = list;
         _rebuildMergedList();
       });
@@ -216,16 +265,27 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
     }
   }
 
+  void _mergeOlder(List<PokiMessage> incoming) {
+    if (incoming.isEmpty) return;
+    final seen = {for (final m in _olderMessages) m.id};
+    for (final m in incoming) {
+      if (seen.add(m.id)) {
+        _olderMessages.add(m);
+      }
+    }
+  }
+
   void _rebuildMergedList() {
     final map = <String, PokiMessage>{};
+    for (final m in _olderMessages) {
+      map[m.id] = m;
+    }
     for (final m in _streamMessages) {
       map[m.id] = m;
     }
-    for (final m in _olderMessages) {
-      map.putIfAbsent(m.id, () => m);
-    }
     final merged = map.values.toList()
       ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    _messageKeys.removeWhere((id, _) => !map.containsKey(id));
     _setState(() => _list = merged);
     _maybeMarkRead();
   }
@@ -234,7 +294,11 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
     if (!_scrollController.hasClients) return;
     final max = _scrollController.position.maxScrollExtent;
     final current = _scrollController.position.pixels;
-    if (current >= max - 200 && !_loadingOlder && _hasMoreOlder && _list.isNotEmpty) {
+    if (max > 0 &&
+        current >= max - 200 &&
+        !_loadingOlder &&
+        _hasMoreOlder &&
+        _list.isNotEmpty) {
       _loadOlderMessages();
     }
   }
@@ -254,14 +318,18 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
       );
 
       if (!mounted) return;
+      final existingIds = {for (final m in _list) m.id};
+      final newlyFetched =
+          older.where((m) => !existingIds.contains(m.id)).toList();
+
       setState(() {
-        if (older.isEmpty || older.length < 40) {
+        if (older.length < 40 || newlyFetched.isEmpty) {
           _hasMoreOlder = false;
         }
-        _olderMessages.addAll(older);
-        _rebuildMergedList();
+        _mergeOlder(newlyFetched);
         _loadingOlder = false;
       });
+      _rebuildMergedList();
     } catch (_) {
       if (mounted) {
         setState(() {
@@ -272,12 +340,16 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
   }
 
   void _toggleSearch() {
+    _searchDebounceTimer?.cancel();
+    _searchSeq++;
     setState(() {
       _isSearchActive = !_isSearchActive;
       if (!_isSearchActive) {
         _searchController.clear();
+        _selectedSearchFilter = 'all';
         _searchResults = null;
         _searchMatchIndex = -1;
+        _isSearchingRunning = false;
         _highlightedMessageId = null;
         _highlightTimer?.cancel();
       }
@@ -292,6 +364,7 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
   }
 
   void _onSearchFilterChanged(String filter) {
+    _searchDebounceTimer?.cancel();
     setState(() {
       _selectedSearchFilter = filter;
     });
@@ -299,8 +372,10 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
   }
 
   Future<void> _runSearch() async {
+    final seq = ++_searchSeq;
     final q = _searchController.text.trim();
     if (q.isEmpty && _selectedSearchFilter == 'all') {
+      if (!mounted) return;
       setState(() {
         _searchResults = null;
         _searchMatchIndex = -1;
@@ -322,7 +397,7 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
         limit: 80,
       );
 
-      if (!mounted) return;
+      if (!mounted || !_isSearchActive || seq != _searchSeq) return;
       setState(() {
         _searchResults = results;
         _searchMatchIndex = results.isNotEmpty ? 0 : -1;
@@ -333,7 +408,7 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
         _jumpToMessage(results.first);
       }
     } catch (_) {
-      if (mounted) {
+      if (mounted && seq == _searchSeq) {
         setState(() {
           _isSearchingRunning = false;
         });
@@ -341,21 +416,25 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
     }
   }
 
+  // ListView(reverse: true) üzerinde yukarı ok = daha eski mesaj (daha yüksek index).
   void _onPrevMatch() {
-    if (_searchResults == null || _searchResults!.isEmpty) return;
+    final results = _searchResults;
+    if (results == null || results.isEmpty) return;
     setState(() {
-      _searchMatchIndex =
-          (_searchMatchIndex - 1 + _searchResults!.length) % _searchResults!.length;
+      _searchMatchIndex = (_searchMatchIndex + 1) % results.length;
     });
-    _jumpToMessage(_searchResults![_searchMatchIndex]);
+    _jumpToMessage(results[_searchMatchIndex]);
   }
 
+  // ListView(reverse: true) üzerinde aşağı ok = daha yeni mesaj (daha düşük index).
   void _onNextMatch() {
-    if (_searchResults == null || _searchResults!.isEmpty) return;
+    final results = _searchResults;
+    if (results == null || results.isEmpty) return;
     setState(() {
-      _searchMatchIndex = (_searchMatchIndex + 1) % _searchResults!.length;
+      _searchMatchIndex =
+          (_searchMatchIndex - 1 + results.length) % results.length;
     });
-    _jumpToMessage(_searchResults![_searchMatchIndex]);
+    _jumpToMessage(results[_searchMatchIndex]);
   }
 
   void _jumpToMessage(PokiMessage target) => _scrollToMessage(target);
@@ -368,42 +447,54 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
   Future<bool> _ensureMessageLoaded(String messageId) async {
     if (_list.any((m) => m.id == messageId)) return true;
 
-    // Hedef mesaj yüklenene kadar eski mesajları parça parça çek
-    int batches = 6;
-    while (!_list.any((m) => m.id == messageId) && _hasMoreOlder && batches > 0) {
-      batches--;
-      final oldest = _list.isNotEmpty ? _list.last : null;
-      if (oldest == null) break;
-
-      final batch = await _messages.fetchOlderMessages(
-        widget.roomId,
-        before: oldest.createdAt,
-        limit: 40,
-      );
-      if (!mounted) return false;
-      if (batch.isEmpty) {
-        _hasMoreOlder = false;
-        break;
+    try {
+      if (mounted) {
+        setState(() => _loadingOlder = true);
       }
-      if (batch.length < 40) {
-        _hasMoreOlder = false;
-      }
-      _olderMessages.addAll(batch);
-      _rebuildMergedList();
-      await Future.delayed(const Duration(milliseconds: 16));
-    }
 
-    // Listede hala yoksa tekil olarak çek
-    if (!_list.any((m) => m.id == messageId)) {
-      final single = await _messages.fetchSingleMessage(messageId);
-      if (!mounted) return false;
-      if (single != null) {
-        _olderMessages.add(single);
+      int batches = 6;
+      while (
+          !_list.any((m) => m.id == messageId) && _hasMoreOlder && batches > 0) {
+        batches--;
+        final oldest = _list.isNotEmpty ? _list.last : null;
+        if (oldest == null) break;
+
+        final batch = await _messages.fetchOlderMessages(
+          widget.roomId,
+          before: oldest.createdAt,
+          limit: 40,
+        );
+        if (!mounted) return false;
+        final existingIds = {for (final m in _list) m.id};
+        final newlyFetched =
+            batch.where((m) => !existingIds.contains(m.id)).toList();
+
+        if (batch.length < 40 || newlyFetched.isEmpty) {
+          _hasMoreOlder = false;
+        }
+        _mergeOlder(newlyFetched);
         _rebuildMergedList();
+        await WidgetsBinding.instance.endOfFrame;
+        if (!_hasMoreOlder) break;
+      }
+
+      if (!_list.any((m) => m.id == messageId)) {
+        final single = await _messages.fetchSingleMessage(messageId);
+        if (!mounted) return false;
+        if (single != null) {
+          _mergeOlder([single]);
+          _rebuildMergedList();
+        }
+      }
+
+      return _list.any((m) => m.id == messageId);
+    } catch (_) {
+      return false;
+    } finally {
+      if (mounted) {
+        setState(() => _loadingOlder = false);
       }
     }
-
-    return _list.any((m) => m.id == messageId);
   }
 
   Future<void> _scrollToMessageId(String messageId) async {
@@ -422,14 +513,17 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
       return;
     }
 
-    final target = _list.firstWhere((m) => m.id == messageId);
-    await _scrollToMessage(target);
+    final target = _list.where((m) => m.id == messageId).firstOrNull;
+    if (target != null) {
+      await _scrollToMessage(target);
+    }
   }
 
   Future<void> _scrollToMessage(PokiMessage target) async {
+    final scrollSeq = ++_scrollSeq;
     if (!_list.any((m) => m.id == target.id)) {
       final loaded = await _ensureMessageLoaded(target.id);
-      if (!loaded || !mounted) return;
+      if (!loaded || !mounted || scrollSeq != _scrollSeq) return;
     }
 
     final idx = _list.indexWhere((m) => m.id == target.id);
@@ -437,7 +531,6 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
 
     final key = _messageKeys.putIfAbsent(target.id, () => GlobalKey());
 
-    // 1. Zaten ekranda / önbellekte varsa akıcı şekilde ortaya hizala
     if (key.currentContext != null) {
       await Scrollable.ensureVisible(
         key.currentContext!,
@@ -446,7 +539,6 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
         curve: Curves.easeInOutCubic,
       );
     } else {
-      // 2. Uzaktaysa gerçek ortalama yüksekliği hesaplayıp oraya sıçra
       final max = _scrollController.position.maxScrollExtent;
       final avgHeight = max > 0 && _list.length > 1
           ? (max / (_list.length - 1)).clamp(65.0, 180.0)
@@ -454,9 +546,8 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
       final targetOffset = (idx * avgHeight).clamp(0.0, max);
       _scrollController.jumpTo(targetOffset);
 
-      // Çerçevenin oluşturulmasını bekle
-      await Future.delayed(const Duration(milliseconds: 50));
-      if (!mounted) return;
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted || scrollSeq != _scrollSeq) return;
 
       final ctx = _messageKeys[target.id]?.currentContext;
       if (ctx != null) {
@@ -467,12 +558,15 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
           curve: Curves.easeOutCubic,
         );
       } else {
-        // İkincil hassas hizalama
         final newMax = _scrollController.position.maxScrollExtent;
-        final newAvg = newMax > 0 && _list.length > 1 ? newMax / (_list.length - 1) : avgHeight;
+        final newAvg = newMax > 0 && _list.length > 1
+            ? newMax / (_list.length - 1)
+            : avgHeight;
         _scrollController.jumpTo((idx * newAvg).clamp(0.0, newMax));
-        await Future.delayed(const Duration(milliseconds: 50));
-        if (mounted && _messageKeys[target.id]?.currentContext != null) {
+        await WidgetsBinding.instance.endOfFrame;
+        if (mounted &&
+            scrollSeq == _scrollSeq &&
+            _messageKeys[target.id]?.currentContext != null) {
           await Scrollable.ensureVisible(
             _messageKeys[target.id]!.currentContext!,
             alignment: 0.5,
@@ -483,8 +577,7 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
       }
     }
 
-    // 3. Mesajı parlayan turuncu çerçeveyle vurgula
-    if (mounted) {
+    if (mounted && scrollSeq == _scrollSeq) {
       setState(() {
         _highlightedMessageId = target.id;
       });
@@ -506,7 +599,7 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
   // ---------------------------------------------------------------- okundu
 
   void _maybeMarkRead() {
-    if (!_foreground) return;
+    if (!_foreground || _myId.isEmpty) return;
     final hasUnread = _list.any(
       (m) => m.senderId != _myId && !m.isRead && m.type != 'foggy',
     );
@@ -535,6 +628,7 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
     VoidCallback? onTap,
     Duration duration = const Duration(seconds: 4),
   }) {
+    if (!mounted) return;
     _toastTimer?.cancel();
     setState(() {
       _toast = text;
@@ -551,13 +645,40 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
     });
   }
 
+  void _pushRoomSubroute(
+    Widget page, {
+    bool protectedFullscreen = false,
+    PokiActivity? activity,
+  }) {
+    NotificationCenter.instance.isChatVisible = false;
+    if (protectedFullscreen) {
+      NotificationRouter.isProtectedFullscreenActive = true;
+    }
+    if (activity != null) {
+      _presence?.setActivity(activity);
+    }
+    Navigator.of(context)
+        .push(MaterialPageRoute<void>(builder: (_) => page))
+        .then((_) {
+      NotificationCenter.instance.isChatVisible = true;
+      if (protectedFullscreen) {
+        NotificationRouter.isProtectedFullscreenActive = false;
+      }
+      if (mounted && activity != null) {
+        _presence?.setActivity(PokiActivity.chatting);
+      }
+    });
+  }
+
   void _onPoke(PokeEvent event) {
+    if (!mounted) return;
     HapticFeedback.mediumImpact();
     setState(() => _burstId = ++_burstCounter);
     _showToast('Pıt! 🐾 ${event.nickname} şu an seni düşünüyor');
   }
 
   void _onBite(BiteEvent event) {
+    if (!mounted) return;
     HapticFeedback.heavyImpact();
     setState(() {
       _incomingBite = event;
@@ -569,6 +690,7 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
   }
 
   void _onDoodleInvite(PokeEvent event) {
+    if (!mounted) return;
     HapticFeedback.mediumImpact();
     _showToast(
       '🎨 ${event.nickname} birlikte çizmeye çağırıyor • Katıl',
@@ -581,28 +703,29 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
   }
 
   void _onQuizInvite(QuizInvite invite) {
+    if (!mounted) return;
     HapticFeedback.mediumImpact();
     _showToast(
       '🐾 ${invite.hostNickname} seni Poki Quiz\'e çağırıyor 💖 Katıl',
       duration: const Duration(seconds: 15),
       onTap: () {
         _hideToast();
-        GameLobbyService.instance.clearInvite();
-        Navigator.of(context).push(
-          MaterialPageRoute<void>(
-            builder: (_) => QuizGameScreen(
-              roomId: widget.roomId,
-              config: invite.config,
-              deck: QuizDeck(invite.questions),
-              isHost: false,
-            ),
+        GameLobbyService.instance.clearQuizInvite();
+        _pushRoomSubroute(
+          QuizGameScreen(
+            roomId: widget.roomId,
+            config: invite.config,
+            deck: QuizDeck(invite.questions),
+            isHost: false,
           ),
+          protectedFullscreen: true,
         );
       },
     );
   }
 
   void _onCanvasInvite(CanvasInvite invite) {
+    if (!mounted) return;
     HapticFeedback.mediumImpact();
     _showToast(
       '🐾 ${invite.hostNickname} seni İki Pati Bir Tuval\'e çağırıyor 🎨 Katıl',
@@ -610,21 +733,21 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
       onTap: () {
         _hideToast();
         GameLobbyService.instance.clearCanvasInvite();
-        Navigator.of(context).push(
-          MaterialPageRoute<void>(
-            builder: (_) => PokiCanvasScreen(
-              roomId: widget.roomId,
-              isCoop: true,
-              myNickname: _me?.nickname,
-              partnerNickname: _partner?.nickname ?? invite.hostNickname,
-            ),
+        _pushRoomSubroute(
+          PokiCanvasScreen(
+            roomId: widget.roomId,
+            isCoop: true,
+            myNickname: _me?.nickname,
+            partnerNickname: _partner?.nickname ?? invite.hostNickname,
           ),
+          protectedFullscreen: true,
         );
       },
     );
   }
 
   void _onPuzzleInvite(PuzzleInvite invite) {
+    if (!mounted) return;
     HapticFeedback.mediumImpact();
     _showToast(
       '🧩 ${invite.hostNickname} seni Poki Puzzle\'a çağırıyor 💖 Katıl',
@@ -632,13 +755,13 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
       onTap: () {
         _hideToast();
         GameLobbyService.instance.clearPuzzleInvite();
-        Navigator.of(context).push(
-          MaterialPageRoute<void>(
-            builder: (_) => PuzzleGameScreen(
-              roomId: widget.roomId,
-              config: invite.config,
-            ),
+        _pushRoomSubroute(
+          PuzzleGameScreen(
+            roomId: widget.roomId,
+            config: invite.config,
+            isHost: false,
           ),
+          protectedFullscreen: true,
         );
       },
     );
@@ -652,44 +775,41 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
       final invite = GameLobbyService.instance.activeQuizInvite;
       if (invite != null) {
         GameLobbyService.instance.clearQuizInvite();
-        Navigator.of(context).push(
-          MaterialPageRoute<void>(
-            builder: (_) => QuizGameScreen(
-              roomId: widget.roomId,
-              config: invite.config,
-              deck: QuizDeck(invite.questions),
-              isHost: false,
-            ),
+        _pushRoomSubroute(
+          QuizGameScreen(
+            roomId: widget.roomId,
+            config: invite.config,
+            deck: QuizDeck(invite.questions),
+            isHost: false,
           ),
+          protectedFullscreen: true,
         );
       } else {
-        Navigator.of(context).push(
-          MaterialPageRoute<void>(
-            builder: (_) => QuizLobbyScreen(roomId: widget.roomId),
-          ),
+        _pushRoomSubroute(
+          QuizLobbyScreen(roomId: widget.roomId),
+          activity: PokiActivity.gamesHub,
         );
       }
     } else if (actionType == 'puzzle') {
       final invite = GameLobbyService.instance.activePuzzleInvite;
       if (invite != null) {
         GameLobbyService.instance.clearPuzzleInvite();
-        Navigator.of(context).push(
-          MaterialPageRoute<void>(
-            builder: (_) => PuzzleGameScreen(
-              roomId: widget.roomId,
-              config: invite.config,
-            ),
+        _pushRoomSubroute(
+          PuzzleGameScreen(
+            roomId: widget.roomId,
+            config: invite.config,
+            isHost: false,
           ),
+          protectedFullscreen: true,
         );
       } else {
-        Navigator.of(context).push(
-          MaterialPageRoute<void>(
-            builder: (_) => GamesHubScreen(
+        _pushRoomSubroute(
+          GamesHubScreen(
             roomId: widget.roomId,
             myNickname: _me?.nickname,
             partnerNickname: _partner?.nickname,
           ),
-          ),
+          activity: PokiActivity.gamesHub,
         );
       }
     }
@@ -725,30 +845,13 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
   }
 
   void _openArcade() {
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => GamesHubScreen(
-            roomId: widget.roomId,
-            myNickname: _me?.nickname,
-            partnerNickname: _partner?.nickname,
-          ),
+    _pushRoomSubroute(
+      GamesHubScreen(
+        roomId: widget.roomId,
+        myNickname: _me?.nickname,
+        partnerNickname: _partner?.nickname,
       ),
-    );
-  }
-
-  void _openPuzzle() {
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => PuzzleSetupScreen(roomId: widget.roomId),
-      ),
-    );
-  }
-
-  void _openQuiz() {
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => QuizLobbyScreen(roomId: widget.roomId),
-      ),
+      activity: PokiActivity.gamesHub,
     );
   }
 
@@ -779,25 +882,17 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
 
   Future<void> _sendBite({String? spot}) async {
     final now = DateTime.now();
-    final last = _lastPokeSent;
-    if (last != null &&
-        now.difference(last) < const Duration(milliseconds: 1200)) {
+    final last = _lastBiteSent;
+    if (last != null && now.difference(last) < _biteCooldown) {
       _snack('Biraz yavaş, kedi nefes alsın 🐾');
       return;
     }
-    _lastPokeSent = now;
+    _lastBiteSent = now;
     final scenario = PokiBiteScenario.getRandom();
     final finalSpot = spot ?? scenario.spot;
     final myNick = _me?.nickname ?? 'Biri';
     final partnerNick = _partner?.nickname ?? 'Karşı taraf';
     try {
-      await _presence?.sendBite(
-        myNick,
-        spot: finalSpot,
-        title: scenario.title,
-        phrase: scenario.phrase,
-        emoji: scenario.emoji,
-      );
       await _messages.sendBite(
         widget.roomId,
         spot: finalSpot,
@@ -807,11 +902,20 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
         phrase: scenario.phrase,
         emoji: scenario.emoji,
       );
+      await _presence?.sendBite(
+        myNick,
+        spot: finalSpot,
+        title: scenario.title,
+        phrase: scenario.phrase,
+        emoji: scenario.emoji,
+      );
       NotificationRepository.instance.notifyPartner(
         roomId: widget.roomId,
         type: NotificationType.poke,
       );
       _snack('${scenario.emoji} ${scenario.title} yapıldı! 🐾');
+    } on PokiException catch (e) {
+      _snack(e.message);
     } catch (_) {
       _snack('Isırık gönderilemedi, tekrar dener misin?');
     }
@@ -824,6 +928,8 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
       await _messages.sendFoggy(widget.roomId, text);
     } on PokiException catch (e) {
       _snack(e.message);
+    } catch (_) {
+      _snack('Buğulu mesaj gönderilemedi 🐾');
     }
   }
 
@@ -839,6 +945,8 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
           await _messages.sendSticker(widget.roomId, sticker.id);
         } on PokiException catch (e) {
           _snack(e.message);
+        } catch (_) {
+          _snack('Çıkartma gönderilemedi 🐾');
         }
       },
     );
@@ -851,45 +959,45 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
   }
 
   void _openWorkshop() {
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => DoodleStudioScreen(
-          roomId: widget.roomId,
-          onInvitePartner: _inviteToDoodle,
-        ),
+    _pushRoomSubroute(
+      DoodleStudioScreen(
+        roomId: widget.roomId,
+        onInvitePartner: _inviteToDoodle,
       ),
+      activity: PokiActivity.workshop,
     );
   }
 
   void _openLive({bool invite = true}) {
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => LiveDoodleScreen(
-          roomId: widget.roomId,
-          onInvitePartner: invite ? _inviteToDoodle : null,
-        ),
+    _pushRoomSubroute(
+      LiveDoodleScreen(
+        roomId: widget.roomId,
+        onInvitePartner: invite ? _inviteToDoodle : null,
       ),
+      protectedFullscreen: true,
+      activity: PokiActivity.inLiveDoodle,
     );
   }
 
   void _openMemories() {
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => MemoriesScreen(roomId: widget.roomId),
-      ),
+    _pushRoomSubroute(
+      MemoriesScreen(roomId: widget.roomId),
+      activity: PokiActivity.memories,
     );
   }
 
   Future<void> _onMessageLongPress(PokiMessage m, bool mine) async {
-    final pinnable = m.type == 'text' || m.type == 'sticker' || m.type == 'foggy';
+    final pinnable =
+        m.type == 'text' || m.type == 'sticker' || m.type == 'foggy';
     final hidden = m.type == 'foggy' && !mine && !m.isRead;
     if (!pinnable || hidden) return;
 
     final pin = await showModalBottomSheet<bool>(
       context: context,
-      backgroundColor: PokiColors.background,
+      backgroundColor: PokiColors.backgroundOf(context),
       shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(PokiRadius.card)),
+        borderRadius:
+            BorderRadius.vertical(top: Radius.circular(PokiRadius.card)),
       ),
       builder: (ctx) => SafeArea(
         child: Padding(
@@ -902,12 +1010,14 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
         ),
       ),
     );
-    if (pin != true) return;
+    if (pin != true || !mounted) return;
     try {
       await _memories.addFromMessage(m);
       _snack('Anılara iğnelendi 📌');
     } on PokiException catch (e) {
       _snack(e.message);
+    } catch (_) {
+      _snack('Anılara eklenemedi 🐾');
     }
   }
 
@@ -931,8 +1041,9 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
   PokiReplyInfo? get _currentReplyInfo {
     final m = _replyingTo;
     if (m == null) return null;
-    final senderName =
-        m.senderId == _myId ? 'Sen' : (_partner?.nickname ?? 'Partnerin');
+    final senderName = m.senderId == _myId
+        ? (_me?.nickname ?? 'Sen')
+        : (_partner?.nickname ?? 'Partnerin');
     final snippet = m.displaySnippet;
     return PokiReplyInfo(
       messageId: m.id,
@@ -942,17 +1053,27 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
   }
 
   Future<void> _send(String text) async {
+    final originalReply = _replyingTo;
     final replyInfo = _currentReplyInfo;
     setState(() => _replyingTo = null);
 
     try {
       await _messages.sendText(widget.roomId, text, reply: replyInfo);
     } on PokiException catch (e) {
+      if (mounted && _replyingTo == null && originalReply != null) {
+        setState(() => _replyingTo = originalReply);
+      }
       _snack(e.message);
+    } catch (_) {
+      if (mounted && _replyingTo == null && originalReply != null) {
+        setState(() => _replyingTo = originalReply);
+      }
+      _snack('Mesaj gönderilemedi 🐾');
     }
   }
 
   Future<void> _sendVoice(VoiceRecordResult result) async {
+    final originalReply = _replyingTo;
     final replyInfo = _currentReplyInfo;
     setState(() => _replyingTo = null);
 
@@ -967,8 +1088,14 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
 
       await _messages.sendVoice(widget.roomId, voiceData, reply: replyInfo);
     } on PokiException catch (e) {
+      if (mounted && _replyingTo == null && originalReply != null) {
+        setState(() => _replyingTo = originalReply);
+      }
       _snack(e.message);
     } catch (_) {
+      if (mounted && _replyingTo == null && originalReply != null) {
+        setState(() => _replyingTo = originalReply);
+      }
       _snack('Sesli mesaj gönderilemedi 🐾');
     }
   }
@@ -988,7 +1115,7 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
     HapticFeedback.mediumImpact();
     await signaling.startCall();
 
-    if (!mounted) return;
+    if (!mounted || signaling.state == CallState.idle) return;
     _openCallScreen(signaling, partner);
   }
 
@@ -996,26 +1123,37 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
     final signaling = _callSignaling;
     final partner = _partner;
     if (signaling == null || partner == null || !mounted) return;
+    if (_incomingSheetOpen || _callScreenOpen) return;
 
+    _incomingSheetOpen = true;
     HapticFeedback.heavyImpact();
 
     IncomingCallSheet.show(
       context,
       caller: partner,
-      onAccept: () {
+      onAccept: () async {
+        _incomingSheetOpen = false;
         Navigator.of(context).pop();
-        signaling.acceptCall();
+        await signaling.acceptCall();
+        if (!mounted || signaling.state == CallState.idle) return;
         _openCallScreen(signaling, partner);
       },
       onReject: () {
+        _incomingSheetOpen = false;
         Navigator.of(context).pop();
         signaling.rejectCall();
       },
-    );
+    ).whenComplete(() {
+      _incomingSheetOpen = false;
+    });
   }
 
   void _onCallEnded(CallEndReason reason) {
     if (!mounted) return;
+    if (_incomingSheetOpen) {
+      _incomingSheetOpen = false;
+      Navigator.of(context).maybePop();
+    }
     setState(() {
       _callScreenOpen = false;
     });
@@ -1033,6 +1171,8 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
   }
 
   void _openCallScreen(CallSignalingService signaling, PokiUser partner) {
+    if (_callScreenOpen || signaling.state == CallState.idle) return;
+    NotificationRouter.isProtectedFullscreenActive = true;
     setState(() => _callScreenOpen = true);
     Navigator.of(context)
         .push(
@@ -1045,7 +1185,10 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
       ),
     )
         .then((_) {
-      setState(() => _callScreenOpen = false);
+      NotificationRouter.isProtectedFullscreenActive = false;
+      if (mounted) {
+        setState(() => _callScreenOpen = false);
+      }
     });
   }
 
@@ -1055,7 +1198,7 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
     final partnerName = _partner?.nickname ?? 'karşı taraf';
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (_) => AlertDialog(
+      builder: (ctx) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
         title: const Row(
           children: [
@@ -1076,7 +1219,7 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
         actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
         actions: [
           TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
+            onPressed: () => Navigator.of(ctx).pop(false),
             child: const Text('Vazgeç', style: TextStyle(color: Colors.grey)),
           ),
           ElevatedButton(
@@ -1087,7 +1230,7 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
                 borderRadius: BorderRadius.circular(14),
               ),
             ),
-            onPressed: () => Navigator.of(context).pop(true),
+            onPressed: () => Navigator.of(ctx).pop(true),
             child: const Text('Evet, Cebi Kapat'),
           ),
         ],
@@ -1096,10 +1239,14 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
     if (confirmed != true) return;
     try {
       await _rooms.closeRoom();
+      NotificationCenter.instance.unbindRoom();
+      GameLobbyService.instance.reset();
       RoomPresence.current?.dispose();
       RoomPresence.current = null;
     } on PokiException catch (e) {
       _snack(e.message);
+    } catch (_) {
+      _snack('Cep kapatılamadı 🐾');
     }
   }
 
@@ -1116,7 +1263,8 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
   Widget build(BuildContext context) {
     if (_loading) {
       return const Scaffold(
-        body: Center(child: CircularProgressIndicator(color: PokiColors.primary)),
+        body:
+            Center(child: CircularProgressIndicator(color: PokiColors.primary)),
       );
     }
     if (_error != null) {
@@ -1126,6 +1274,7 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
     final presence = _presence;
     final signaling = _callSignaling;
     final partner = _partner;
+    final isInCall = signaling != null && signaling.state != CallState.idle;
 
     return Scaffold(
       body: Stack(
@@ -1141,14 +1290,13 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
                 streak: _room?.streakCount ?? 1,
                 onClosePocket: _confirmClosePocket,
                 onPetTap: () {
-                  Navigator.of(context).push(
-                    MaterialPageRoute(
-                      builder: (_) => PetScreen(
-                        roomId: widget.roomId,
-                        myNickname: _me?.nickname ?? 'Sen',
-                        partnerNickname: _partner?.nickname ?? 'Partnerin',
-                      ),
+                  _pushRoomSubroute(
+                    PetScreen(
+                      roomId: widget.roomId,
+                      myNickname: _me?.nickname ?? 'Sen',
+                      partnerNickname: _partner?.nickname ?? 'Partnerin',
                     ),
+                    protectedFullscreen: true,
                   );
                 },
                 onQuickAction: _handleQuickAction,
@@ -1182,7 +1330,11 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
                   !_callScreenOpen &&
                   signaling.state != CallState.idle &&
                   signaling.state != CallState.ringing)
-                MiniCallOverlay(partner: partner, signaling: signaling),
+                MiniCallOverlay(
+                  partner: partner,
+                  signaling: signaling,
+                  onOpenCallScreen: () => _openCallScreen(signaling, partner),
+                ),
               MessageInput(
                 onSend: _send,
                 onSendVoice: _sendVoice,
@@ -1191,6 +1343,7 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
                 replyInfo: _currentReplyInfo,
                 onCancelReply: () => setState(() => _replyingTo = null),
                 focusNode: _inputFocusNode,
+                isInCall: isInCall,
               ),
             ],
           ),
@@ -1258,7 +1411,7 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
     return ListView.builder(
       controller: _scrollController,
       reverse: true,
-      cacheExtent: 1500.0,
+      cacheExtent: 600.0,
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
       itemCount: totalCount,
       itemBuilder: (context, index) {
@@ -1270,7 +1423,7 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  SizedBox(
+                  const SizedBox(
                     width: 14,
                     height: 14,
                     child: CircularProgressIndicator(
@@ -1283,7 +1436,7 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
                     '🐾 Eski anılar getiriliyor...',
                     style: TextStyle(
                       fontSize: 12,
-                      color: PokiColors.textOf(context).withOpacity(0.6),
+                      color: PokiColors.textOf(context).withValues(alpha: 0.6),
                     ),
                   ),
                 ],
@@ -1304,7 +1457,7 @@ class _PokiRoomScreenState extends State<PokiRoomScreen>
                     style: TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w600,
-                      color: PokiColors.textOf(context).withOpacity(0.55),
+                      color: PokiColors.textOf(context).withValues(alpha: 0.55),
                     ),
                   ),
                 ],

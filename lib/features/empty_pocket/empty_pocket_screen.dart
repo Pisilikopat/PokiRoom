@@ -96,6 +96,8 @@ class _EmptyPocketScreenState extends State<EmptyPocketScreen> {
       }
     } on PokiException catch (e) {
       _showSnack(e.message);
+    } catch (_) {
+      _showSnack('İşlem tamamlanamadı, tekrar dener misin? 🐾');
     }
   }
 

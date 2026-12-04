@@ -126,25 +126,34 @@ class _PetCardWidgetState extends State<PetCardWidget> {
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    InkWell(
-                      onTap: widget.onTapHeader,
-                      borderRadius: BorderRadius.circular(12),
-                      child: Row(
-                        children: [
-                          const Text('🐾', style: TextStyle(fontSize: 20)),
-                          const SizedBox(width: 8),
-                          Text(
-                            s?.petName ?? PetStrings.defaultPetName,
-                            style: const TextStyle(
-                              fontSize: 16,
-                              fontWeight: FontWeight.bold,
+                    Flexible(
+                      child: InkWell(
+                        onTap: widget.onTapHeader,
+                        borderRadius: BorderRadius.circular(12),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Text('🐾', style: TextStyle(fontSize: 20)),
+                            const SizedBox(width: 8),
+                            Flexible(
+                              child: Text(
+                                s?.petName ?? PetStrings.defaultPetName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
                             ),
-                          ),
-                          const SizedBox(width: 4),
-                          const Icon(Icons.arrow_forward_ios_rounded, size: 14, color: Colors.grey),
-                        ],
+                            const SizedBox(width: 4),
+                            const Icon(Icons.arrow_forward_ios_rounded,
+                                size: 14, color: Colors.grey),
+                          ],
+                        ),
                       ),
                     ),
+                    const SizedBox(width: 8),
                     Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
@@ -283,14 +292,19 @@ class _PetCardWidgetState extends State<PetCardWidget> {
                                 Row(
                                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                                   children: [
-                                    Text(
-                                      'Başucu Notu (${s.lastActionBy == controller.myId ? (controller.myNickname.isNotEmpty ? controller.myNickname : "Sen") : controller.partnerNickname})',
-                                      style: const TextStyle(
-                                        color: Color(0xFFC7D2FE),
-                                        fontSize: 11.5,
-                                        fontWeight: FontWeight.bold,
+                                    Expanded(
+                                      child: Text(
+                                        'Başucu Notu (${s.lastActionBy == controller.myId ? (controller.myNickname.isNotEmpty ? controller.myNickname : "Sen") : controller.partnerNickname})',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          color: Color(0xFFC7D2FE),
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.bold,
+                                        ),
                                       ),
                                     ),
+                                    const SizedBox(width: 8),
                                     const Row(
                                       mainAxisSize: MainAxisSize.min,
                                       children: [
@@ -374,13 +388,20 @@ class _PetCardWidgetState extends State<PetCardWidget> {
                               style: ElevatedButton.styleFrom(
                                 backgroundColor: const Color(0xFFF59E0B),
                                 foregroundColor: Colors.white,
+                                padding: const EdgeInsets.symmetric(horizontal: 6),
                                 shape: RoundedRectangleBorder(
                                   borderRadius: BorderRadius.circular(16),
                                 ),
                                 minimumSize: const Size(0, 44),
                               ),
-                              icon: const Text('🐟', style: TextStyle(fontSize: 16)),
-                              label: const Text(PetStrings.feedButton),
+                              icon: const Text('🐟', style: TextStyle(fontSize: 15)),
+                              label: const Flexible(
+                                child: Text(
+                                  PetStrings.feedButton,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
                               onPressed: isBusy ? null : controller.feed,
                             ),
                           ),
@@ -390,40 +411,55 @@ class _PetCardWidgetState extends State<PetCardWidget> {
                               style: ElevatedButton.styleFrom(
                                 backgroundColor: const Color(0xFFEC4899),
                                 foregroundColor: Colors.white,
+                                padding: const EdgeInsets.symmetric(horizontal: 6),
                                 shape: RoundedRectangleBorder(
                                   borderRadius: BorderRadius.circular(16),
                                 ),
                                 minimumSize: const Size(0, 44),
                               ),
-                              icon: const Text('🤚', style: TextStyle(fontSize: 16)),
-                              label: const Text(PetStrings.petButton),
+                              icon: const Text('🤚', style: TextStyle(fontSize: 15)),
+                              label: const Flexible(
+                                child: Text(
+                                  PetStrings.petButton,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
                               onPressed: isBusy ? null : controller.pet,
                             ),
                           ),
                           const SizedBox(width: 8),
-                          ElevatedButton.icon(
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: const Color(0xFF6366F1),
-                              foregroundColor: Colors.white,
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(16),
+                          Expanded(
+                            child: ElevatedButton.icon(
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: const Color(0xFF6366F1),
+                                foregroundColor: Colors.white,
+                                padding: const EdgeInsets.symmetric(horizontal: 6),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                ),
+                                minimumSize: const Size(0, 44),
                               ),
-                              minimumSize: const Size(44, 44),
-                              padding: const EdgeInsets.symmetric(horizontal: 12),
+                              icon: const Icon(Icons.bedtime_rounded, size: 17),
+                              label: const Flexible(
+                                child: Text(
+                                  PetStrings.sleepButton,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              onPressed: isBusy
+                                  ? null
+                                  : () async {
+                                      final note = await showDialog<String>(
+                                        context: context,
+                                        builder: (_) => const BedsideNoteDialog(),
+                                      );
+                                      if (note != null) {
+                                        controller.sleep(note);
+                                      }
+                                    },
                             ),
-                            icon: const Icon(Icons.bedtime_rounded, size: 18),
-                            label: const Text(PetStrings.sleepButton),
-                            onPressed: isBusy
-                                ? null
-                                : () async {
-                                    final note = await showDialog<String>(
-                                      context: context,
-                                      builder: (_) => const BedsideNoteDialog(),
-                                    );
-                                    if (note != null) {
-                                      controller.sleep(note);
-                                    }
-                                  },
                           ),
                         ],
                       ),

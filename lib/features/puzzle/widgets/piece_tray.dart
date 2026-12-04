@@ -38,19 +38,29 @@ class PieceTray extends StatelessWidget {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Text(
-                '🐾 Kalan Parçalar (${unplacedPieces.length})',
-                style:
-                    textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w800),
+              Flexible(
+                child: Text(
+                  '🐾 Kalan Parçalar (${unplacedPieces.length})',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: textTheme.titleSmall
+                      ?.copyWith(fontWeight: FontWeight.w800),
+                ),
               ),
-              if (selectedPiece != null)
-                Text(
-                  'Yuvasına veya tekrar dokun ➔',
-                  style: textTheme.labelSmall?.copyWith(
-                    color: const Color(0xFFFF9800),
-                    fontWeight: FontWeight.bold,
+              if (selectedPiece != null) ...[
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    'Yuvasına veya tekrar dokun ➔',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: textTheme.labelSmall?.copyWith(
+                      color: const Color(0xFFFF9800),
+                      fontWeight: FontWeight.bold,
+                    ),
                   ),
                 ),
+              ],
             ],
           ),
           const SizedBox(height: 8),
@@ -85,7 +95,8 @@ class PieceTray extends StatelessWidget {
 
                       return GestureDetector(
                         onTap: () => onPieceTap?.call(pieceIndex),
-                        child: Draggable<int>(
+                        child: LongPressDraggable<int>(
+                          delay: const Duration(milliseconds: 140),
                           data: pieceIndex,
                           feedback: Material(
                             type: MaterialType.transparency,

@@ -27,8 +27,10 @@ class ActivityCenterSheet extends StatelessWidget {
   Future<void> _markAll(BuildContext context) async {
     final messenger = ScaffoldMessenger.of(context);
     try {
+      NotificationCenter.instance.markAllLocalRead();
       await NotificationRepository.instance.markAllAsRead();
     } catch (_) {
+      if (!context.mounted) return;
       messenger
         ..hideCurrentSnackBar()
         ..showSnackBar(const SnackBar(
@@ -40,6 +42,7 @@ class ActivityCenterSheet extends StatelessWidget {
   void _open(BuildContext context, PokiNotification n) {
     Navigator.of(context).pop();
     if (!n.isRead) {
+      NotificationCenter.instance.markLocalRead(n.id);
       NotificationRepository.instance.markAsRead(n.id).catchError((_) {});
     }
     NotificationRouter.open(n);

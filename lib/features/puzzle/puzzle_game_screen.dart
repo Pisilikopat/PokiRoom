@@ -34,6 +34,7 @@ class PuzzleGameScreen extends StatefulWidget {
 
 class _PuzzleGameScreenState extends State<PuzzleGameScreen> {
   PuzzleSync? _sync;
+  final ValueNotifier<bool> _fallbackPartnerPresent = ValueNotifier<bool>(false);
   StreamSubscription<PuzzlePieceMove>? _moveSub;
   StreamSubscription<void>? _restartSub;
   StreamSubscription<void>? _abandonSub;
@@ -114,6 +115,7 @@ class _PuzzleGameScreenState extends State<PuzzleGameScreen> {
 
   void _onRemotePiecePlaced(PuzzlePieceMove move) {
     if (!mounted || _isCompleted) return;
+    if (_placedSlots.containsKey(move.slotIndex)) return;
 
     setState(() {
       _placedSlots[move.slotIndex] = move.pieceIndex;
@@ -134,6 +136,7 @@ class _PuzzleGameScreenState extends State<PuzzleGameScreen> {
 
   void _onRemoteRestart() {
     if (!mounted) return;
+    _sync?.setCompleted(false);
     setState(() {
       _initPieces();
       _startTimer();
@@ -196,7 +199,7 @@ class _PuzzleGameScreenState extends State<PuzzleGameScreen> {
           children: [
             Text('🐾', style: TextStyle(fontSize: 24)),
             SizedBox(width: 8),
-            Text('Oyundan Çıkılsın mı?'),
+            Expanded(child: Text('Oyundan Çıkılsın mı?')),
           ],
         ),
         content: const Text(
@@ -230,7 +233,7 @@ class _PuzzleGameScreenState extends State<PuzzleGameScreen> {
   }
 
   void _onSlotDrop(int slotIndex, int pieceIndex) {
-    if (_isCompleted) return;
+    if (_isCompleted || _placedSlots.containsKey(slotIndex)) return;
 
     if (slotIndex == pieceIndex) {
       // Doğru yuva!
@@ -272,19 +275,18 @@ class _PuzzleGameScreenState extends State<PuzzleGameScreen> {
   }
 
   void _onPieceTap(int pieceIndex) {
-    setState(() {
-      if (_selectedTrayPiece == pieceIndex) {
-        // İkinci kez aynı parçaya dokunulunca otomatik kendi yuvasına yerleştirilsin!
-        _onSlotDrop(pieceIndex, pieceIndex);
-      } else {
-        _selectedTrayPiece = pieceIndex;
-        HapticFeedback.selectionClick();
-      }
-    });
+    if (_selectedTrayPiece == pieceIndex) {
+      // İkinci kez aynı parçaya dokunulunca otomatik kendi yuvasına yerleştirilsin!
+      _onSlotDrop(pieceIndex, pieceIndex);
+    } else {
+      setState(() => _selectedTrayPiece = pieceIndex);
+      HapticFeedback.selectionClick();
+    }
   }
 
   void _handleVictory() {
     _isCompleted = true;
+    _sync?.setCompleted(true);
     _timer?.cancel();
     HapticFeedback.heavyImpact();
 
@@ -393,6 +395,7 @@ class _PuzzleGameScreenState extends State<PuzzleGameScreen> {
     _moveSub?.cancel();
     _restartSub?.cancel();
     _abandonSub?.cancel();
+    _fallbackPartnerPresent.dispose();
     _sync?.dispose();
     RoomPresence.current?.setActivity(PokiActivity.chatting);
     super.dispose();
@@ -433,7 +436,7 @@ class _PuzzleGameScreenState extends State<PuzzleGameScreen> {
                 // Üst Durum Çubuğu
                 ValueListenableBuilder<bool>(
                   valueListenable:
-                      _sync?.partnerPresent ?? ValueNotifier(false),
+                      _sync?.partnerPresent ?? _fallbackPartnerPresent,
                   builder: (context, partnerHere, _) {
                     return PuzzleTopBar(
                       mode: widget.config.mode,

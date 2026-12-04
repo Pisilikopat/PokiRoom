@@ -17,7 +17,7 @@ class PokiReplyInfo {
   final String snippet;
 
   String get cleanSnippet {
-    if (snippet.contains('poki_bite')) {
+    if (PokiBiteData.tryParse(snippet) != null) {
       return '🦷 Tatlış bir ısırık';
     }
     return snippet;
@@ -61,7 +61,7 @@ class PokiMessage {
 
   bool get isText => type == 'text';
   bool get isVoice => type == 'voice';
-  bool get isBite => PokiBiteData.tryParse(cleanContent) != null || cleanContent.contains('poki_bite');
+  bool get isBite => PokiBiteData.tryParse(cleanContent) != null;
 
   PokiBiteData? get biteData => PokiBiteData.tryParse(cleanContent);
 
@@ -76,9 +76,6 @@ class PokiMessage {
     if (type == 'time_capsule') return '⏳ Zaman kapsülü';
 
     var text = cleanContent;
-    if (text.contains('poki_bite')) {
-      return '🦷 Tatlış bir ısırık';
-    }
     if (text.length > 50) text = '${text.substring(0, 47)}...';
     return text;
   }

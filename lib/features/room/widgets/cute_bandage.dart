@@ -1,5 +1,4 @@
 // lib/features/room/widgets/cute_bandage.dart
-import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 

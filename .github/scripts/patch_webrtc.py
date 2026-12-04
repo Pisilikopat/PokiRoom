@@ -28,14 +28,14 @@ def patch():
                             return m.group(0)
 
                         new_content = re.sub(r'compileSdkVersion\s*\(?\s*(\d+)\s*\)?', bump, content)
-                        new_content = re.sub(r'compileSdk\s*=\s*(\d+)', bump, new_content)
+                        new_content = re.sub(r'compileSdk\s*(?:=\s*|\s+)(\d+)', bump, new_content)
                         if new_content != content:
                             with open(path, "w", encoding="utf-8") as f:
                                 f.write(new_content)
-                            print(f"Patched compileSdkVersion -> 34 in {path}")
+                            print(f"Patched compileSdk -> 34 in {path}")
                             patched_count += 1
                     except Exception as e:
-                        pass
+                        print(f"Warning: could not patch {path}: {e}")
     print(f"--- Patching Done: {patched_count} files patched ---")
 
 if __name__ == "__main__":

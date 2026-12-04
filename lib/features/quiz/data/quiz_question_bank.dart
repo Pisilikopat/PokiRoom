@@ -219,5 +219,41 @@ class QuizQuestionBank {
       text: 'Hayalimdeki yaşam yeri neresi?',
       options: ['Büyük şehir', 'Deniz kenarı', 'Dağ evi', 'Başka bir ülke'],
     ),
+    QuizQuestion(
+      id: 'd4',
+      category: QuizCategory.daily,
+      text: 'Canım tatlı çektiğinde ilk tercihim hangisi?',
+      options: ['Çikolatalı brownie/sufle', 'Meyveli pasta/dondurma', 'Sütlü tatlılar', 'Kurabiye & kahve'],
+    ),
+    QuizQuestion(
+      id: 'd5',
+      category: QuizCategory.daily,
+      text: 'Stresli bir günün ardından en iyi ilaç nedir?',
+      options: ['Sana sarılıp sohbet etmek', 'Sıcak bir duş ve uyku', 'Müzik açıp kafayı dağıtmak', 'Bolca lezzetli yemek'],
+    ),
+    QuizQuestion(
+      id: 'm4',
+      category: QuizCategory.memories,
+      text: 'Birlikte yaptığımız en keyifli şey hangisi?',
+      options: ['Sabaha kadar sohbet etmek', 'Birlikte film/dizi izlemek', 'Oyunlarda tatlı tatlı kapışmak', 'Birlikte yemek/kahve keyfi'],
+    ),
+    QuizQuestion(
+      id: 'm5',
+      category: QuizCategory.memories,
+      text: 'Bende ilk dikkatini çeken özelliğim neydi?',
+      options: ['Gülüşüm & enerjim', 'Konuşma tarzım & esprilerim', 'Bakışlarım & mimiklerim', 'Sıcakkanlılığım'],
+    ),
+    QuizQuestion(
+      id: 'h4',
+      category: QuizCategory.dreams,
+      text: 'Piyango çıksa ilk ortak harcamamız ne olurdu?',
+      options: ['Dünya turuna çıkmak', 'Hayalimizdeki evi almak', 'Kendi tatlı dükkanımızı açmak', 'Yarısını biriktirip keyif yapmak'],
+    ),
+    QuizQuestion(
+      id: 'h5',
+      category: QuizCategory.dreams,
+      text: 'Birlikte bir evcil hayvan sahiplensek hangisi olurdu?',
+      options: ['Pofuduk bir kedi 🐱', 'Neşeli bir köpek 🐶', 'İkisi birden! 🐾', 'Küçük şirin bir tavşan 🐰'],
+    ),
   ];
 }

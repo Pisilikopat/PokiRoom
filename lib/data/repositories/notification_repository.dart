@@ -14,17 +14,34 @@ class NotificationRepository {
   final Map<String, String> _partnerCache = {};
   String? _myName;
 
-  String get _uid => _db.auth.currentUser!.id;
+  String? get _uidOrNull => _db.auth.currentUser?.id;
+  String get _uid {
+    final id = _uidOrNull;
+    if (id == null) throw StateError('Oturum açık değil');
+    return id;
+  }
+
+  /// Çıkış / hesap değişiminde tekil önbelleği temizler.
+  void reset() {
+    _partnerCache.clear();
+    _myName = null;
+  }
 
   /// Bana gelen bildirimler, en yeni ilk sırada (son 50).
-  Stream<List<PokiNotification>> watchNotifications() => _db
-      .from('room_notifications')
-      .stream(primaryKey: ['id'])
-      .eq('receiver_id', _uid)
-      .order('created_at', ascending: false)
-      .limit(50)
-      .map((rows) =>
-          rows.map(PokiNotification.tryParse).whereType<PokiNotification>().toList());
+  Stream<List<PokiNotification>> watchNotifications() {
+    final uid = _uidOrNull;
+    if (uid == null) return const Stream.empty();
+    return _db
+        .from('room_notifications')
+        .stream(primaryKey: ['id'])
+        .eq('receiver_id', uid)
+        .order('created_at', ascending: false)
+        .limit(50)
+        .map((rows) => rows
+            .map(PokiNotification.tryParse)
+            .whereType<PokiNotification>()
+            .toList());
+  }
 
   /// Belirli bir alıcıya bildirim yazar. Bildirimler "en iyi çaba" mantığıyla
   /// çalışır: hata asıl işlemi (mesaj, çıkartma...) asla bozmaz. Başarıyı döner.

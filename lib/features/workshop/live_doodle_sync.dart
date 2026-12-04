@@ -24,6 +24,7 @@ class LiveDoodleSync {
   }) : _db = client ?? Supabase.instance.client;
 
   static const Duration _flushInterval = Duration(milliseconds: 50);
+  static const int _syncChunkSize = 40;
 
   final String roomId;
   final String myId;
@@ -45,7 +46,7 @@ class LiveDoodleSync {
       ..onStrokePoints = _onPoints
       ..onStrokeEnd = _onEnd
       ..onUndo = ((id) => _send('undo', {'id': id}))
-      ..onClear = (() => _send('clear', {}));
+      ..onClear = _onLocalClear;
 
     final channel = _db.channel(
       'room:$roomId:doodle',
@@ -59,7 +60,7 @@ class LiveDoodleSync {
         .onBroadcast(event: 'sync_request', callback: _onSyncRequest)
         .onBroadcast(event: 'sync_state', callback: _onSyncState)
         .subscribe((status, error) async {
-      if (status == RealtimeSubscribeStatus.subscribed) {
+      if (status == RealtimeSubscribeStatus.subscribed && !_disposed) {
         await channel.track({'here': true});
         _send('sync_request', {});
       }
@@ -74,7 +75,15 @@ class LiveDoodleSync {
     if (channel == null || _disposed) return;
     channel
         .sendBroadcastMessage(event: event, payload: {...payload, 'from': myId})
-        .catchError((_) {});
+        .then<void>((_) {}, onError: (_) {});
+  }
+
+  void _onLocalClear() {
+    _flushTimer?.cancel();
+    _flushTimer = null;
+    _pending.clear();
+    _pendingId = null;
+    _send('clear', {});
   }
 
   void _onStart(DoodleStroke s) {
@@ -126,6 +135,7 @@ class LiveDoodleSync {
   }
 
   void _onRemoteStroke(Map<String, dynamic> raw) {
+    if (_disposed) return;
     try {
       final d = _unwrap(raw);
       if (d['from'] == myId) return;
@@ -138,20 +148,25 @@ class LiveDoodleSync {
             color: (d['c'] as num).toInt(),
             width: (d['w'] as num).toDouble(),
             ownerId: (d['o'] as String?) ?? '',
-            points: [Offset((d['x'] as num).toDouble(), (d['y'] as num).toDouble())],
+            points: [
+              Offset((d['x'] as num).toDouble(), (d['y'] as num).toDouble()),
+            ],
           ));
         case 'update':
-          final flat = (d['p'] as List).map((e) => (e as num).toDouble()).toList();
+          final flat =
+              (d['p'] as List).map((e) => (e as num).toDouble()).toList();
           controller.remoteAppend(id, [
-            for (var i = 0; i + 1 < flat.length; i += 2) Offset(flat[i], flat[i + 1]),
+            for (var i = 0; i + 1 < flat.length; i += 2)
+              Offset(flat[i], flat[i + 1]),
           ]);
         default:
-          break; // 'end': ek işlem gerekmez
+          break;
       }
     } catch (_) {}
   }
 
   void _onRemoteUndo(Map<String, dynamic> raw) {
+    if (_disposed) return;
     try {
       final d = _unwrap(raw);
       if (d['from'] == myId) return;
@@ -161,22 +176,33 @@ class LiveDoodleSync {
   }
 
   void _onRemoteClear(Map<String, dynamic> raw) {
+    if (_disposed) return;
     final d = _unwrap(raw);
     if (d['from'] == myId) return;
     controller.remoteClear();
   }
 
   void _onSyncRequest(Map<String, dynamic> raw) {
+    if (_disposed) return;
     final d = _unwrap(raw);
     final requester = d['from'] as String?;
     if (requester == null || requester == myId || controller.isEmpty) return;
-    _send('sync_state', {
-      'to': requester,
-      'strokes': [for (final s in controller.strokes) s.toMap()],
-    });
+
+    final all = controller.strokes;
+    for (var i = 0; i < all.length; i += _syncChunkSize) {
+      final chunk = all.sublist(
+        i,
+        i + _syncChunkSize > all.length ? all.length : i + _syncChunkSize,
+      );
+      _send('sync_state', {
+        'to': requester,
+        'strokes': [for (final s in chunk) s.toMap()],
+      });
+    }
   }
 
   void _onSyncState(Map<String, dynamic> raw) {
+    if (_disposed) return;
     try {
       final d = _unwrap(raw);
       if (d['to'] != myId) return;
@@ -198,6 +224,8 @@ class LiveDoodleSync {
   void dispose() {
     _disposed = true;
     _flushTimer?.cancel();
+    _flushTimer = null;
+    _pending.clear();
     controller
       ..onStrokeStart = null
       ..onStrokePoints = null
@@ -205,6 +233,7 @@ class LiveDoodleSync {
       ..onUndo = null
       ..onClear = null;
     final channel = _channel;
+    _channel = null;
     if (channel != null) {
       channel.untrack();
       _db.removeChannel(channel);

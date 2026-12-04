@@ -83,4 +83,19 @@ class NotificationService {
       debugPrint('FCM Token Supabase kayıt hatası: $e');
     }
   }
+
+  /// Çıkış yapmadan önce cihazın eski hesapta kalmış FCM token'ını temizler.
+  Future<void> clearTokenFromSupabase() async {
+    if (kIsWeb) return;
+    try {
+      final user = Supabase.instance.client.auth.currentUser;
+      if (user == null) return;
+      await Supabase.instance.client
+          .from('users')
+          .update({'fcm_token': null})
+          .eq('id', user.id);
+    } catch (e) {
+      debugPrint('FCM Token temizleme hatası: $e');
+    }
+  }
 }

@@ -119,6 +119,7 @@ class MessageBubble extends StatelessWidget {
               onLongPress: onLongPress,
               child: AnimatedContainer(
                 duration: const Duration(milliseconds: 320),
+                constraints: BoxConstraints(maxWidth: maxWidth),
                 margin: const EdgeInsets.symmetric(vertical: 4),
                 decoration: BoxDecoration(
                   color: bubbleColor,

@@ -2,7 +2,6 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
-import '../../core/theme/poki_theme.dart';
 import '../../data/services/room_presence.dart';
 import 'doodle_controller.dart';
 import 'live_doodle_screen.dart';

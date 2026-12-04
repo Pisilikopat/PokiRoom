@@ -60,18 +60,24 @@ class _RegisterScreenState extends State<RegisterScreen> {
     });
 
     try {
-      await Supabase.instance.client.auth.signUp(
+      final res = await Supabase.instance.client.auth.signUp(
         email: email,
         password: password,
         data: {'nickname': nickname},
       );
-      if (mounted) {
+      if (!mounted) return;
+      if (res.session != null) {
+        // Otomatik giriş açıldıysa alttaki AuthGate HomeScreen'i göstereceği için bu sayfayı kapat
+        Navigator.of(context).pop();
+      } else {
         setState(() => _success = true);
       }
     } on AuthException catch (e) {
-      setState(() => _error = _friendlyError(e.message));
+      if (mounted) setState(() => _error = _friendlyError(e.message));
     } catch (_) {
-      setState(() => _error = 'Kayıt olunamadı, tekrar dener misin? 🐱');
+      if (mounted) {
+        setState(() => _error = 'Kayıt olunamadı, tekrar dener misin? 🐱');
+      }
     } finally {
       if (mounted) setState(() => _loading = false);
     }

@@ -68,6 +68,7 @@ class GameLobbyService extends ChangeNotifier {
   RealtimeChannel? _channel;
   String? _roomId;
   String? _myId;
+  bool _disposed = false;
 
   CanvasInvite? _activeCanvasInvite;
   CanvasInvite? get activeCanvasInvite =>
@@ -77,12 +78,16 @@ class GameLobbyService extends ChangeNotifier {
   String? _canvasPartnerNickname;
   DateTime? _lastCanvasPresence;
   Timer? _canvasExpiryTimer;
+  Timer? _inviteExpiryTimer;
 
   bool get isCanvasActive {
-    if (_activeCanvasInvite != null && !_activeCanvasInvite!.isExpired) return true;
-    if (!_isPartnerInCanvas) return false;
-    if (_lastCanvasPresence == null) return false;
-    return DateTime.now().difference(_lastCanvasPresence!) < const Duration(seconds: 15);
+    if (_isPartnerInCanvas && _lastCanvasPresence != null) {
+      if (DateTime.now().difference(_lastCanvasPresence!) <
+          const Duration(seconds: 15)) {
+        return true;
+      }
+    }
+    return _activeCanvasInvite != null && !_activeCanvasInvite!.isExpired;
   }
 
   String get canvasPartnerNickname {
@@ -112,11 +117,23 @@ class GameLobbyService extends ChangeNotifier {
       StreamController<PuzzleInvite>.broadcast();
   Stream<PuzzleInvite> get onPuzzleInvite => _puzzleInviteEvents.stream;
 
+  void _notifySafe() {
+    if (!_disposed) notifyListeners();
+  }
+
+  void _scheduleInviteExpiryRefresh() {
+    _inviteExpiryTimer?.cancel();
+    _inviteExpiryTimer = Timer(const Duration(minutes: 5, seconds: 1), () {
+      _notifySafe();
+    });
+  }
+
   void init(String roomId) {
-    if (_roomId == roomId && _channel != null) return;
-    _disposeChannel();
+    final uid = _db.auth.currentUser?.id;
+    if (_roomId == roomId && _channel != null && _myId == uid) return;
+    reset();
     _roomId = roomId;
-    _myId = _db.auth.currentUser?.id;
+    _myId = uid;
 
     final myKey = _myId ?? '';
     final channel = _db.channel(
@@ -124,17 +141,41 @@ class GameLobbyService extends ChangeNotifier {
       opts: RealtimeChannelConfig(key: myKey),
     );
 
+    _channel = channel;
     channel
         .onBroadcast(event: 'quiz_invite', callback: _handleQuizInvite)
-        .onBroadcast(event: 'quiz_cancel', callback: (_) => clearQuizInvite())
+        .onBroadcast(event: 'quiz_cancel', callback: (p) => _handleCancel(p, clearQuizInvite))
         .onBroadcast(event: 'puzzle_invite', callback: _handlePuzzleInvite)
-        .onBroadcast(event: 'puzzle_cancel', callback: (_) => clearPuzzleInvite())
+        .onBroadcast(event: 'puzzle_cancel', callback: (p) => _handleCancel(p, clearPuzzleInvite))
         .onBroadcast(event: 'canvas_invite', callback: _handleCanvasInvite)
         .onBroadcast(event: 'canvas_presence', callback: _handleCanvasPresence)
-        .onBroadcast(event: 'canvas_cancel', callback: (_) => clearCanvasInvite())
+        .onBroadcast(event: 'canvas_cancel', callback: (p) => _handleCancel(p, clearCanvasInvite))
         .subscribe();
+  }
 
-    _channel = channel;
+  void _handleCancel(Map<String, dynamic> payload, VoidCallback clearFn) {
+    final nested = payload['payload'];
+    final data = nested is Map ? nested.cast<String, dynamic>() : payload;
+    if (data['from'] == _myId) return;
+    clearFn();
+  }
+
+  /// Oda kapanışında veya hesap çıkışında tüm davet ve kanal durumunu sıfırlar.
+  void reset() {
+    _canvasExpiryTimer?.cancel();
+    _canvasExpiryTimer = null;
+    _inviteExpiryTimer?.cancel();
+    _inviteExpiryTimer = null;
+    _disposeChannel();
+    _roomId = null;
+    _myId = null;
+    _activeCanvasInvite = null;
+    _activeQuizInvite = null;
+    _activePuzzleInvite = null;
+    _isPartnerInCanvas = false;
+    _canvasPartnerNickname = null;
+    _lastCanvasPresence = null;
+    _notifySafe();
   }
 
   void _handleCanvasPresence(Map<String, dynamic> payload) {
@@ -150,15 +191,19 @@ class GameLobbyService extends ChangeNotifier {
     _isPartnerInCanvas = active;
     _canvasPartnerNickname = nickname;
     _lastCanvasPresence = active ? DateTime.now() : null;
+    if (!active) {
+      // Partner tuvalden çıkınca eski davet bayrağı 5 dakika asılı kalmasın
+      _activeCanvasInvite = null;
+    }
 
     _canvasExpiryTimer?.cancel();
     if (active) {
       _canvasExpiryTimer = Timer(const Duration(seconds: 15), () {
         _isPartnerInCanvas = false;
-        notifyListeners();
+        _notifySafe();
       });
     }
-    notifyListeners();
+    _notifySafe();
   }
 
   void _handleCanvasInvite(Map<String, dynamic> payload) {
@@ -178,8 +223,9 @@ class GameLobbyService extends ChangeNotifier {
       );
 
       _activeCanvasInvite = invite;
-      _canvasInviteEvents.add(invite);
-      notifyListeners();
+      if (!_canvasInviteEvents.isClosed) _canvasInviteEvents.add(invite);
+      _scheduleInviteExpiryRefresh();
+      _notifySafe();
     } catch (_) {}
   }
 
@@ -210,8 +256,9 @@ class GameLobbyService extends ChangeNotifier {
       );
 
       _activeQuizInvite = invite;
-      _quizInviteEvents.add(invite);
-      notifyListeners();
+      if (!_quizInviteEvents.isClosed) _quizInviteEvents.add(invite);
+      _scheduleInviteExpiryRefresh();
+      _notifySafe();
     } catch (_) {}
   }
 
@@ -236,8 +283,9 @@ class GameLobbyService extends ChangeNotifier {
       );
 
       _activePuzzleInvite = invite;
-      _puzzleInviteEvents.add(invite);
-      notifyListeners();
+      if (!_puzzleInviteEvents.isClosed) _puzzleInviteEvents.add(invite);
+      _scheduleInviteExpiryRefresh();
+      _notifySafe();
     } catch (_) {}
   }
 
@@ -313,17 +361,17 @@ class GameLobbyService extends ChangeNotifier {
 
   void clearCanvasInvite() {
     _activeCanvasInvite = null;
-    notifyListeners();
+    _notifySafe();
   }
 
   void clearQuizInvite() {
     _activeQuizInvite = null;
-    notifyListeners();
+    _notifySafe();
   }
 
   void clearPuzzleInvite() {
     _activePuzzleInvite = null;
-    notifyListeners();
+    _notifySafe();
   }
 
   void clearInvite() {
@@ -333,15 +381,18 @@ class GameLobbyService extends ChangeNotifier {
   }
 
   void _disposeChannel() {
-    if (_channel != null) {
-      _db.removeChannel(_channel!);
-      _channel = null;
+    final ch = _channel;
+    _channel = null;
+    if (ch != null) {
+      unawaited(_db.removeChannel(ch));
     }
   }
 
   @override
   void dispose() {
+    _disposed = true;
     _canvasExpiryTimer?.cancel();
+    _inviteExpiryTimer?.cancel();
     _disposeChannel();
     _canvasInviteEvents.close();
     _quizInviteEvents.close();

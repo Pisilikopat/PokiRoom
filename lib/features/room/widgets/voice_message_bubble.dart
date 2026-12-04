@@ -1,14 +1,18 @@
 // lib/features/room/widgets/voice_message_bubble.dart
 import 'dart:async';
+
 import 'package:audioplayers/audioplayers.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../../core/theme/poki_theme.dart';
 import '../../../data/models/poki_voice_data.dart';
+import '../../../data/repositories/voice_repository.dart';
+import '../services/voice_recorder_service.dart';
 
 /// Sohbet ekranında sesli mesajları oynatan, interaktif dalga formu ve hız kontrolü
-/// içeren sevimli Poki temalı ses baloncuğu bileşeni.
+/// içeren Poki temalı ses baloncuğu bileşeni.
 class VoiceMessageBubble extends StatefulWidget {
   const VoiceMessageBubble({
     super.key,
@@ -21,17 +25,32 @@ class VoiceMessageBubble extends StatefulWidget {
   final bool isMine;
   final Widget meta;
 
+  static Future<void> pauseActivePlayer() async {
+    await _VoiceMessageBubbleState.pauseActive();
+  }
+
   @override
   State<VoiceMessageBubble> createState() => _VoiceMessageBubbleState();
 }
 
 class _VoiceMessageBubbleState extends State<VoiceMessageBubble> {
-  late final AudioPlayer _player;
+  static _VoiceMessageBubbleState? _activeBubble;
+
+  static Future<void> pauseActive() async {
+    final active = _activeBubble;
+    if (active != null && active.mounted) {
+      await active._pauseQuietly();
+    }
+  }
+
+  AudioPlayer? _player;
+  String? _resolvedUrl;
 
   PlayerState _playerState = PlayerState.stopped;
   Duration _position = Duration.zero;
   double _speed = 1.0;
   bool _isSeeking = false;
+  bool _loadingPlay = false;
 
   StreamSubscription? _posSub;
   StreamSubscription? _stateSub;
@@ -39,22 +58,25 @@ class _VoiceMessageBubbleState extends State<VoiceMessageBubble> {
 
   bool get _isPlaying => _playerState == PlayerState.playing;
 
-  @override
-  void initState() {
-    super.initState();
-    _player = AudioPlayer();
+  AudioPlayer _ensurePlayer() {
+    final existing = _player;
+    if (existing != null) return existing;
 
-    _stateSub = _player.onPlayerStateChanged.listen((state) {
+    final player = AudioPlayer();
+    _player = player;
+
+    _stateSub = player.onPlayerStateChanged.listen((state) {
       if (mounted) setState(() => _playerState = state);
     });
-
-    _posSub = _player.onPositionChanged.listen((pos) {
+    _posSub = player.onPositionChanged.listen((pos) {
       if (mounted && !_isSeeking) {
         setState(() => _position = pos);
       }
     });
-
-    _completeSub = _player.onPlayerComplete.listen((_) {
+    _completeSub = player.onPlayerComplete.listen((_) {
+      if (_activeBubble == this) {
+        _activeBubble = null;
+      }
       if (mounted) {
         setState(() {
           _playerState = PlayerState.completed;
@@ -62,28 +84,100 @@ class _VoiceMessageBubbleState extends State<VoiceMessageBubble> {
         });
       }
     });
+    return player;
+  }
+
+  Future<void> _pauseQuietly() async {
+    try {
+      await _player?.pause();
+    } catch (_) {}
+    if (_activeBubble == this) {
+      _activeBubble = null;
+    }
   }
 
   @override
   void dispose() {
+    if (_activeBubble == this) {
+      _activeBubble = null;
+    }
     _posSub?.cancel();
     _stateSub?.cancel();
     _completeSub?.cancel();
-    _player.dispose();
+    _player?.dispose();
+    _player = null;
     super.dispose();
   }
 
+  Future<Source> _buildSource() async {
+    // 1. Önce doğrudan gömülü bayt varsa Android'de güvenli BytesSource kullan
+    if (!kIsWeb) {
+      final rawBytes = widget.voice.bytes;
+      if (rawBytes != null && rawBytes.isNotEmpty && widget.voice.url.startsWith('data:')) {
+        return BytesSource(rawBytes, mimeType: 'audio/m4a');
+      }
+    }
+
+    // 2. Özel Supabase bucket için signed URL çöz
+    _resolvedUrl ??= await VoiceRepository().resolvePlayableUrl(widget.voice);
+    return UrlSource(_resolvedUrl!);
+  }
+
   Future<void> _togglePlay() async {
+    if (_loadingPlay) return;
     HapticFeedback.selectionClick();
 
     if (_isPlaying) {
-      await _player.pause();
-    } else {
-      if (_playerState == PlayerState.completed || _position >= widget.voice.duration) {
-        await _player.seek(Duration.zero);
+      await _pauseQuietly();
+      return;
+    }
+
+    setState(() => _loadingPlay = true);
+    try {
+      // Diğer tüm çalan sesli mesajları duraklat ve kayıt/arama hook'unu güncelle
+      if (_activeBubble != null && _activeBubble != this) {
+        await _activeBubble!._pauseQuietly();
       }
-      await _player.setPlaybackRate(_speed);
-      await _player.play(UrlSource(widget.voice.url));
+      _activeBubble = this;
+      VoiceRecorderService.setPlaybackPauseHook(() {
+        unawaited(VoiceMessageBubble.pauseActivePlayer());
+      });
+
+      final player = _ensurePlayer();
+
+      if (_playerState == PlayerState.paused &&
+          _position > Duration.zero &&
+          _position < widget.voice.duration) {
+        await player.setPlaybackRate(_speed);
+        await player.resume();
+        return;
+      }
+
+      // Completed veya stopped durumda asla seek(0) ile 30sn bekletme; doğrudan yeni play başlat
+      final source = await _buildSource();
+      if (!mounted) return;
+      await player.setPlaybackRate(_speed);
+      await player.play(source, position: Duration.zero);
+    } catch (e) {
+      debugPrint('[VoiceBubble] playback error: $e');
+      _resolvedUrl = null;
+      if (_activeBubble == this) _activeBubble = null;
+      if (mounted) {
+        setState(() {
+          _playerState = PlayerState.stopped;
+          _position = Duration.zero;
+        });
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            const SnackBar(
+              content: Text('Sesli mesaj oynatılamadı 🐾'),
+              duration: Duration(seconds: 2),
+            ),
+          );
+      }
+    } finally {
+      if (mounted) setState(() => _loadingPlay = false);
     }
   }
 
@@ -98,16 +192,19 @@ class _VoiceMessageBubbleState extends State<VoiceMessageBubble> {
         _speed = 1.0;
       }
     });
-    if (_isPlaying) {
-      _player.setPlaybackRate(_speed);
+    if (_isPlaying && _player != null) {
+      _player!.setPlaybackRate(_speed).catchError((_) {});
     }
   }
 
   void _seekToProgress(double progress) {
-    final targetMs = (widget.voice.durationMs * progress).toInt();
+    final targetMs = (widget.voice.durationMs * progress).round();
     final target = Duration(milliseconds: targetMs);
     setState(() => _position = target);
-    _player.seek(target);
+    if (_player != null &&
+        (_playerState == PlayerState.playing || _playerState == PlayerState.paused)) {
+      _player!.seek(target).catchError((_) {});
+    }
   }
 
   String _formatTime(Duration d) {
@@ -124,12 +221,14 @@ class _VoiceMessageBubbleState extends State<VoiceMessageBubble> {
     final currentMs = _position.inMilliseconds.clamp(0, totalMs);
     final progress = currentMs / totalMs;
 
-    final bars = widget.voice.waveform.isEmpty
+    final rawBars = widget.voice.waveform.isEmpty
         ? List.generate(24, (i) => 25 + (i % 4) * 18)
         : widget.voice.waveform;
+    final bars = rawBars.length > 24 ? rawBars.sublist(0, 24) : rawBars;
 
-    final activeColor = PokiColors.primaryButton;
-    final inactiveColor = PokiColors.textOf(context).withOpacity(0.22);
+    final activeColor = PokiColors.primaryButtonOf(context);
+    final textCol = PokiColors.textOf(context);
+    final inactiveColor = textCol.withValues(alpha: 0.22);
 
     return Container(
       constraints: const BoxConstraints(minWidth: 200, maxWidth: 280),
@@ -150,68 +249,77 @@ class _VoiceMessageBubbleState extends State<VoiceMessageBubble> {
                   onTap: _togglePlay,
                   child: Padding(
                     padding: const EdgeInsets.all(9),
-                    child: Icon(
-                      _isPlaying
-                          ? Icons.pause_rounded
-                          : Icons.play_arrow_rounded,
-                      size: 24,
-                      color: Colors.white,
-                    ),
+                    child: _loadingPlay
+                        ? const SizedBox(
+                            width: 24,
+                            height: 24,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2.2,
+                              color: Colors.white,
+                            ),
+                          )
+                        : Icon(
+                            _isPlaying
+                                ? Icons.pause_rounded
+                                : Icons.play_arrow_rounded,
+                            size: 24,
+                            color: Colors.white,
+                          ),
                   ),
                 ),
               ),
               const SizedBox(width: 10),
 
-              // 2. İnteraktif Ses Dalgası (Dokunup Sarılabilir)
+              // 2. İnteraktif Ses Dalgası (Kendi LayoutBuilder genişliği ile hassas sarma)
               Expanded(
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onHorizontalDragStart: (_) => _isSeeking = true,
-                  onHorizontalDragUpdate: (details) {
-                    final box = context.findRenderObject() as RenderBox?;
-                    if (box == null) return;
-                    final localX = details.localPosition.dx;
-                    final width = box.size.width - 90;
-                    if (width > 0) {
-                      final p = (localX / width).clamp(0.0, 1.0);
-                      _seekToProgress(p);
-                    }
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    final waveWidth =
+                        constraints.maxWidth <= 0 ? 1.0 : constraints.maxWidth;
+                    return GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onHorizontalDragStart: (_) => _isSeeking = true,
+                      onHorizontalDragUpdate: (details) {
+                        final p =
+                            (details.localPosition.dx / waveWidth).clamp(0.0, 1.0);
+                        _seekToProgress(p);
+                      },
+                      onHorizontalDragEnd: (_) => _isSeeking = false,
+                      onHorizontalDragCancel: () => _isSeeking = false,
+                      onTapDown: (details) {
+                        final p =
+                            (details.localPosition.dx / waveWidth).clamp(0.0, 1.0);
+                        _seekToProgress(p);
+                      },
+                      child: SizedBox(
+                        height: 38,
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            for (var i = 0; i < bars.length; i++)
+                              Expanded(
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(horizontal: 1.0),
+                                  child: _WaveformBar(
+                                    heightFraction:
+                                        (bars[i] / 100).clamp(0.18, 1.0),
+                                    isActive: (i / bars.length) <= progress,
+                                    activeColor: activeColor,
+                                    inactiveColor: inactiveColor,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    );
                   },
-                  onHorizontalDragEnd: (_) => _isSeeking = false,
-                  onTapDown: (details) {
-                    final box = context.findRenderObject() as RenderBox?;
-                    if (box == null) return;
-                    final localX = details.localPosition.dx;
-                    final width = box.size.width - 90;
-                    if (width > 0) {
-                      final p = (localX / width).clamp(0.0, 1.0);
-                      _seekToProgress(p);
-                    }
-                  },
-                  child: SizedBox(
-                    height: 38,
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.center,
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        for (var i = 0; i < bars.length; i++) ...[
-                          _WaveformBar(
-                            heightFraction: (bars[i] / 100).clamp(0.18, 1.0),
-                            isActive: (i / bars.length) <= progress,
-                            activeColor: activeColor,
-                            inactiveColor: inactiveColor,
-                          ),
-                          if (i < bars.length - 1) const SizedBox(width: 2.2),
-                        ],
-                      ],
-                    ),
-                  ),
                 ),
               ),
 
               const SizedBox(width: 8),
 
-              // 3. Hız Değiştirme Butonu (1.0x / 1.5x / 2.0x)
+              // 3. Hız Değiştirme Butonu (1x / 1.5x / 2x)
               InkWell(
                 borderRadius: BorderRadius.circular(10),
                 onTap: _cycleSpeed,
@@ -219,7 +327,7 @@ class _VoiceMessageBubbleState extends State<VoiceMessageBubble> {
                   padding:
                       const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
                   decoration: BoxDecoration(
-                    color: PokiColors.textOf(context).withOpacity(0.08),
+                    color: textCol.withValues(alpha: 0.08),
                     borderRadius: BorderRadius.circular(8),
                   ),
                   child: Text(
@@ -227,7 +335,7 @@ class _VoiceMessageBubbleState extends State<VoiceMessageBubble> {
                     style: textTheme.labelSmall?.copyWith(
                       fontWeight: FontWeight.bold,
                       fontSize: 10,
-                      color: PokiColors.textOf(context).withOpacity(0.8),
+                      color: textCol.withValues(alpha: 0.8),
                     ),
                   ),
                 ),
@@ -237,18 +345,18 @@ class _VoiceMessageBubbleState extends State<VoiceMessageBubble> {
 
           const SizedBox(height: 4),
 
-          // Alt Çubuk: Süre & Meta (Saat, Okundu)
+          // Alt Çubuk: Süre & Meta
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               Text(
-                _isPlaying
+                _isPlaying || _position > Duration.zero
                     ? '${_formatTime(_position)} / ${widget.voice.formattedDuration}'
                     : widget.voice.formattedDuration,
                 style: textTheme.labelSmall?.copyWith(
                   fontSize: 10.5,
                   fontWeight: FontWeight.w600,
-                  color: PokiColors.textOf(context).withOpacity(0.65),
+                  color: textCol.withValues(alpha: 0.65),
                 ),
               ),
               widget.meta,
@@ -275,9 +383,7 @@ class _WaveformBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedContainer(
-      duration: const Duration(milliseconds: 120),
-      width: 3.2,
+    return Container(
       height: 34 * heightFraction,
       decoration: BoxDecoration(
         color: isActive ? activeColor : inactiveColor,

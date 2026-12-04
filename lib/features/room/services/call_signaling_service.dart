@@ -3,10 +3,13 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import 'voice_recorder_service.dart';
+
 /// WebRTC + Supabase Realtime ile sesli arama sinyalizasyonu.
-/// P2P WebRTC, STUN + TURN (Metered Relay) ile NAT/CGNAT aşımı, Supabase Broadcast kanalı.
+/// P2P WebRTC, STUN + TURN ile NAT/CGNAT aşımı, güvenli lifecycle ve yarış korumalı akış.
 class CallSignalingService extends ChangeNotifier {
   CallSignalingService({
     required this.roomId,
@@ -36,25 +39,27 @@ class CallSignalingService extends ChangeNotifier {
   bool _isSpeakerOn = false;
   bool get isSpeakerOn => _isSpeakerOn;
 
-  double _remoteVolume = 0.0;
-  double get remoteVolume => _remoteVolume;
-
   // ───────────── Dahili ─────────────
   RealtimeChannel? _channel;
   RTCPeerConnection? _pc;
   MediaStream? _localStream;
+  MediaStream? _fallbackRemoteStream;
   Timer? _durationTimer;
   Timer? _ringingTimer;
   Timer? _connectingTimeoutTimer;
+  Timer? _disconnectGraceTimer;
   final RTCVideoRenderer _remoteRenderer = RTCVideoRenderer();
   RTCVideoRenderer get remoteRenderer => _remoteRenderer;
+
+  bool _disposed = false;
+  bool _endingCall = false;
+  int _callGen = 0;
 
   // ICE Candidates & Offer Buffer (Yarış durumlarını önlemek için)
   final List<RTCIceCandidate> _pendingCandidates = [];
   bool _hasRemoteDescription = false;
   Map<String, String>? _pendingOffer;
 
-  // STUN + TURN (Farklı ülkeler / Farklı mobil operatörler / Simetrik NAT için)
   static const Map<String, dynamic> _iceServers = {
     'iceServers': [
       {'urls': 'stun:stun.l.google.com:19302'},
@@ -94,6 +99,7 @@ class CallSignalingService extends ChangeNotifier {
       },
     ],
     'sdpSemantics': 'unified-plan',
+    'iceCandidatePoolSize': 2,
   };
 
   // ───────────── Stream controllers ─────────────
@@ -105,15 +111,24 @@ class CallSignalingService extends ChangeNotifier {
   Stream<CallEndReason> get onCallEnded => _onCallEnded.stream;
   Stream<MediaStream> get onRemoteStream => _onRemoteStream.stream;
 
+  void _notifySafe() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
   // ───────────── Başlatma ─────────────
 
   Future<void> init() async {
+    if (_disposed) return;
     try {
       await _remoteRenderer.initialize();
     } catch (_) {}
+    if (_disposed) return;
 
-    _channel = _db.channel('room:$roomId:call');
-    _channel!
+    final ch = _db.channel('room:$roomId:call');
+    _channel = ch;
+    ch
         .onBroadcast(event: 'call_invite', callback: _onCallInvite)
         .onBroadcast(event: 'call_accept', callback: _onCallAccept)
         .onBroadcast(event: 'call_reject', callback: _onCallReject)
@@ -121,22 +136,29 @@ class CallSignalingService extends ChangeNotifier {
         .onBroadcast(event: 'call_answer', callback: _onCallAnswer)
         .onBroadcast(event: 'ice_candidate', callback: _onIceCandidate)
         .onBroadcast(event: 'call_end', callback: _onCallEnd)
-        .subscribe();
+        .subscribe((status, [error]) {
+      if (status == RealtimeSubscribeStatus.channelError) {
+        debugPrint('[CallSignaling] channel error: $error');
+      }
+    });
   }
 
   // ───────────── Arama başlat ─────────────
 
   Future<void> startCall() async {
-    if (_state != CallState.idle) return;
+    if (_disposed || _state != CallState.idle) return;
+    VoiceRecorderService.pauseAnyPlayback();
+    _callGen++;
     _isCaller = true;
     _setState(CallState.calling);
 
     await _broadcast('call_invite', {'from': myId});
+    if (_disposed || _state != CallState.calling) return;
 
     _ringingTimer?.cancel();
     _ringingTimer = Timer(const Duration(seconds: 30), () {
-      if (_state == CallState.calling) {
-        _endCall(CallEndReason.noAnswer, local: true);
+      if (!_disposed && _state == CallState.calling) {
+        unawaited(_endCall(CallEndReason.noAnswer, local: true));
       }
     });
   }
@@ -144,19 +166,20 @@ class CallSignalingService extends ChangeNotifier {
   // ───────────── Aramayı kabul et ─────────────
 
   Future<void> acceptCall() async {
-    if (_state != CallState.ringing) return;
+    if (_disposed || _state != CallState.ringing) return;
+    VoiceRecorderService.pauseAnyPlayback();
+    final gen = ++_callGen;
     _ringingTimer?.cancel();
     _setState(CallState.connecting);
     _startConnectingTimeout();
 
     try {
-      // 1. Önce alıcı taraf peer connection'ı kursun ve mikrofonu alsın
-      await _setupPeerConnection(isOffer: false);
+      await _setupPeerConnection(isOffer: false, generation: gen);
+      if (_disposed || gen != _callGen || _state == CallState.idle) return;
 
-      // 2. Şimdi arayana hazır olduğumuzu bildir
       await _broadcast('call_accept', {'from': myId});
+      if (_disposed || gen != _callGen || _state == CallState.idle) return;
 
-      // 3. Eğer kurulum sırasında offer zaten ulaştıysa hemen yanıtla
       if (_pendingOffer != null) {
         final offer = _pendingOffer!;
         _pendingOffer = null;
@@ -171,8 +194,11 @@ class CallSignalingService extends ChangeNotifier {
   // ───────────── Aramayı reddet ─────────────
 
   Future<void> rejectCall() async {
+    if (_disposed) return;
+    _callGen++;
     _ringingTimer?.cancel();
     _connectingTimeoutTimer?.cancel();
+    _disconnectGraceTimer?.cancel();
     await _broadcast('call_reject', {'from': myId});
     _setState(CallState.idle);
   }
@@ -183,63 +209,94 @@ class CallSignalingService extends ChangeNotifier {
     await _endCall(CallEndReason.ended, local: true);
   }
 
-  // ───────────── Mikrofon ─────────────
+  // ───────────── Mikrofon & Hoparlör ─────────────
 
   void toggleMute() {
+    if (_disposed) return;
     _isMuted = !_isMuted;
     _localStream?.getAudioTracks().forEach((t) {
       t.enabled = !_isMuted;
     });
-    notifyListeners();
+    _notifySafe();
   }
 
-  // ───────────── Hoparlör ─────────────
-
   Future<void> toggleSpeaker() async {
+    if (_disposed || kIsWeb) return;
     _isSpeakerOn = !_isSpeakerOn;
-    if (!kIsWeb) {
+    try {
       await Helper.setSpeakerphoneOn(_isSpeakerOn);
-    }
-    notifyListeners();
+    } catch (_) {}
+    _notifySafe();
   }
 
   // ───────────── Broadcast yardımcıları ─────────────
 
   Future<void> _broadcast(String event, Map<String, dynamic> payload) async {
-    await _channel?.sendBroadcastMessage(event: event, payload: payload);
+    final ch = _channel;
+    if (_disposed || ch == null) return;
+    try {
+      await ch
+          .sendBroadcastMessage(event: event, payload: payload)
+          .timeout(const Duration(seconds: 3));
+    } catch (e) {
+      debugPrint('[CallSignaling] broadcast $event skipped: $e');
+    }
   }
 
   // ───────────── Olay işleyicileri ─────────────
 
   void _onCallInvite(Map<String, dynamic> payload) {
+    if (_disposed) return;
     final from = _extract(payload, 'from') as String?;
-    if (from == myId || _state != CallState.idle) return;
+    if (from == myId) return;
+
+    // İki taraf aynı anda ararsa ID sıralamasına göre glare kilidini çöz
+    if (_state == CallState.calling &&
+        from != null &&
+        myId.compareTo(from) > 0) {
+      _ringingTimer?.cancel();
+      _isCaller = false;
+      _state = CallState.idle;
+    }
+
+    if (_state != CallState.idle) return;
     _ringingTimer?.cancel();
     _ringingTimer = Timer(const Duration(seconds: 30), () {
-      if (_state == CallState.ringing) {
-        _setState(CallState.idle);
+      if (!_disposed && _state == CallState.ringing) {
+        unawaited(_endCall(CallEndReason.noAnswer, local: false));
       }
     });
     _setState(CallState.ringing);
-    _onIncomingCall.add(IncomingCallEvent(callerId: from ?? partnerId));
+    if (!_onIncomingCall.isClosed) {
+      _onIncomingCall.add(IncomingCallEvent(callerId: from ?? partnerId));
+    }
   }
 
   Future<void> _onCallAccept(Map<String, dynamic> payload) async {
+    if (_disposed) return;
     final from = _extract(payload, 'from') as String?;
     if (from == myId || _state != CallState.calling) return;
+    final gen = ++_callGen;
     _ringingTimer?.cancel();
     _setState(CallState.connecting);
     _startConnectingTimeout();
-    await _setupPeerConnection(isOffer: true);
+    try {
+      await _setupPeerConnection(isOffer: true, generation: gen);
+    } catch (e) {
+      debugPrint('[CallSignaling] onCallAccept setup error: $e');
+      await _endCall(CallEndReason.connectionLost, local: true);
+    }
   }
 
   void _onCallReject(Map<String, dynamic> payload) {
+    if (_disposed) return;
     final from = _extract(payload, 'from') as String?;
     if (from == myId) return;
-    _endCall(CallEndReason.rejected, local: false);
+    unawaited(_endCall(CallEndReason.rejected, local: false));
   }
 
   Future<void> _onCallOffer(Map<String, dynamic> payload) async {
+    if (_disposed) return;
     final from = _extract(payload, 'from') as String?;
     if (from == myId) return;
     final sdp = _extract(payload, 'sdp') as String?;
@@ -248,7 +305,7 @@ class CallSignalingService extends ChangeNotifier {
     const sdpType = 'offer';
 
     if (_pc == null) {
-      // Peer connection henüz hazırlanıyorsa offer'ı sakla, bitince işlenecek
+      // PeerConnection + mikrofon hazır olana kadar offer'ı beklet
       _pendingOffer = {'sdp': sdp, 'type': sdpType};
       return;
     }
@@ -257,18 +314,21 @@ class CallSignalingService extends ChangeNotifier {
   }
 
   Future<void> _processOffer(String sdp, String type) async {
-    if (_pc == null) return;
+    final pc = _pc;
+    if (_disposed || pc == null) return;
     try {
-      // Ensure type is strictly valid WebRTC SDP type ('offer' or 'answer')
-      final validSdpType = (type == 'offer' || type == 'answer') ? type : 'offer';
-      await _pc!.setRemoteDescription(RTCSessionDescription(sdp, validSdpType));
+      final validSdpType =
+          (type == 'offer' || type == 'answer') ? type : 'offer';
+      await pc.setRemoteDescription(RTCSessionDescription(sdp, validSdpType));
       await _drainPendingCandidates();
+      if (_disposed || _pc != pc) return;
 
-      final answer = await _pc!.createAnswer({
+      final answer = await pc.createAnswer({
         'offerToReceiveAudio': 1,
         'offerToReceiveVideo': 0,
       });
-      await _pc!.setLocalDescription(answer);
+      await pc.setLocalDescription(answer);
+      if (_disposed || _pc != pc) return;
 
       await _broadcast('call_answer', {
         'from': myId,
@@ -282,14 +342,15 @@ class CallSignalingService extends ChangeNotifier {
   }
 
   Future<void> _onCallAnswer(Map<String, dynamic> payload) async {
+    if (_disposed) return;
     final from = _extract(payload, 'from') as String?;
     if (from == myId) return;
     final sdp = _extract(payload, 'sdp') as String?;
-    if (sdp == null || sdp.isEmpty || _pc == null) return;
+    final pc = _pc;
+    if (sdp == null || sdp.isEmpty || pc == null) return;
 
     try {
-      // In WebRTC, an answer SDP type is always 'answer'
-      await _pc!.setRemoteDescription(RTCSessionDescription(sdp, 'answer'));
+      await pc.setRemoteDescription(RTCSessionDescription(sdp, 'answer'));
       await _drainPendingCandidates();
     } catch (e) {
       debugPrint('[CallSignaling] onCallAnswer error: $e');
@@ -297,20 +358,23 @@ class CallSignalingService extends ChangeNotifier {
   }
 
   Future<void> _onIceCandidate(Map<String, dynamic> payload) async {
+    if (_disposed) return;
     final from = _extract(payload, 'from') as String?;
     if (from == myId) return;
     final candidateStr = _extract(payload, 'candidate') as String?;
-    final sdpMid = _extract(payload, 'sdpMid') as String?;
+    final rawSdpMid = _extract(payload, 'sdpMid') as String?;
     final rawIndex = _extract(payload, 'sdpMLineIndex');
-    final sdpMLineIndex = (rawIndex is num) ? rawIndex.toInt() : null;
+    final sdpMLineIndex = (rawIndex is num) ? rawIndex.toInt() : 0;
+    final sdpMid = rawSdpMid ?? sdpMLineIndex.toString();
 
     if (candidateStr == null || candidateStr.isEmpty) return;
 
     final candidate = RTCIceCandidate(candidateStr, sdpMid, sdpMLineIndex);
 
-    if (_pc != null && _hasRemoteDescription) {
+    final pc = _pc;
+    if (pc != null && _hasRemoteDescription) {
       try {
-        await _pc!.addCandidate(candidate);
+        await pc.addCandidate(candidate);
       } catch (e) {
         debugPrint('[CallSignaling] addCandidate error: $e');
       }
@@ -321,100 +385,167 @@ class CallSignalingService extends ChangeNotifier {
 
   Future<void> _drainPendingCandidates() async {
     _hasRemoteDescription = true;
-    if (_pc == null) return;
-    for (final candidate in _pendingCandidates) {
+    final pc = _pc;
+    if (pc == null || _pendingCandidates.isEmpty) return;
+    final queued = List<RTCIceCandidate>.from(_pendingCandidates);
+    _pendingCandidates.clear();
+    for (final candidate in queued) {
+      if (_disposed || _pc != pc) break;
       try {
-        await _pc!.addCandidate(candidate);
+        await pc.addCandidate(candidate);
       } catch (e) {
         debugPrint('[CallSignaling] drainCandidate error: $e');
       }
     }
-    _pendingCandidates.clear();
   }
 
   void _onCallEnd(Map<String, dynamic> payload) {
+    if (_disposed) return;
     final from = _extract(payload, 'from') as String?;
     if (from == myId) return;
-    _endCall(CallEndReason.ended, local: false);
+    unawaited(_endCall(CallEndReason.ended, local: false));
   }
 
   // ───────────── WebRTC peer bağlantısı ─────────────
 
-  Future<void> _setupPeerConnection({required bool isOffer}) async {
+  Future<void> _setupPeerConnection({
+    required bool isOffer,
+    required int generation,
+  }) async {
     _hasRemoteDescription = false;
     _pendingCandidates.clear();
-    _pendingOffer = null;
+    if (isOffer) _pendingOffer = null;
 
-    _pc = await createPeerConnection(_iceServers);
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+      try {
+        await Permission.bluetoothConnect.request();
+      } catch (_) {}
+    }
 
-    _localStream = await navigator.mediaDevices.getUserMedia({
-      'audio': {
-        'echoCancellation': true,
-        'noiseSuppression': true,
-        'autoGainControl': true,
-        'channelCount': 1,
-      },
-      'video': false,
-    });
+    final pc = await createPeerConnection(_iceServers);
+    MediaStream? stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        'audio': {
+          'echoCancellation': true,
+          'noiseSuppression': true,
+          'autoGainControl': true,
+          'channelCount': 1,
+        },
+        'video': false,
+      });
 
-    for (final track in _localStream!.getAudioTracks()) {
-      track.enabled = !_isMuted;
-      await _pc!.addTrack(track, _localStream!);
+      if (_disposed || generation != _callGen) {
+        await _disposeMediaStream(stream);
+        await _disposePeerConnection(pc);
+        return;
+      }
+
+      for (final track in stream.getAudioTracks()) {
+        track.enabled = !_isMuted;
+        await pc.addTrack(track, stream);
+      }
+
+      if (_disposed || generation != _callGen) {
+        await _disposeMediaStream(stream);
+        await _disposePeerConnection(pc);
+        return;
+      }
+
+      _localStream = stream;
+      _pc = pc;
+    } catch (e) {
+      await _disposeMediaStream(stream);
+      await _disposePeerConnection(pc);
+      rethrow;
     }
 
     if (!kIsWeb) {
-      await Helper.setSpeakerphoneOn(_isSpeakerOn);
+      try {
+        await Helper.setSpeakerphoneOn(_isSpeakerOn);
+      } catch (_) {}
     }
 
-    _pc!.onIceCandidate = (candidate) {
+    pc.onIceCandidate = (candidate) {
+      if (_disposed || _pc != pc) return;
       if (candidate.candidate != null && candidate.candidate!.isNotEmpty) {
         _broadcast('ice_candidate', {
           'from': myId,
           'candidate': candidate.candidate,
-          'sdpMid': candidate.sdpMid,
-          'sdpMLineIndex': candidate.sdpMLineIndex,
+          'sdpMid': candidate.sdpMid ?? (candidate.sdpMLineIndex?.toString() ?? '0'),
+          'sdpMLineIndex': candidate.sdpMLineIndex ?? 0,
         });
       }
     };
 
-    _pc!.onTrack = (event) {
+    pc.onTrack = (event) {
+      if (_disposed || _pc != pc) return;
       debugPrint('[CallSignaling] onTrack: streams=${event.streams.length}');
       if (event.streams.isNotEmpty) {
-        _remoteRenderer.srcObject = event.streams.first;
+        final remoteStream = event.streams.first;
+        _remoteRenderer.srcObject = remoteStream;
         try {
           _remoteRenderer.muted = false;
         } catch (_) {}
-        _onRemoteStream.add(event.streams.first);
+        if (!_onRemoteStream.isClosed) {
+          _onRemoteStream.add(remoteStream);
+        }
+      } else {
+        unawaited(
+          createLocalMediaStream('remote_audio').then((remoteStream) async {
+            if (_disposed || _pc != pc) {
+              await remoteStream.dispose();
+              return;
+            }
+            _fallbackRemoteStream = remoteStream;
+            await remoteStream.addTrack(event.track);
+            _remoteRenderer.srcObject = remoteStream;
+            if (!_onRemoteStream.isClosed) {
+              _onRemoteStream.add(remoteStream);
+            }
+          }).catchError((_) {}),
+        );
       }
-      _markConnected();
     };
 
-    _pc!.onConnectionState = (state) {
-      debugPrint('[CallSignaling] onConnectionState: $state');
-      if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
+    pc.onConnectionState = (connState) {
+      if (_disposed || _pc != pc) return;
+      debugPrint('[CallSignaling] onConnectionState: $connState');
+      if (connState == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
+        _disconnectGraceTimer?.cancel();
         _markConnected();
-      } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateDisconnected ||
-          state == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
-        _endCall(CallEndReason.connectionLost, local: false);
+      } else if (connState ==
+          RTCPeerConnectionState.RTCPeerConnectionStateDisconnected) {
+        _scheduleDisconnectGrace(pc);
+      } else if (connState ==
+          RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
+        unawaited(_endCall(CallEndReason.connectionLost, local: false));
       }
     };
 
-    _pc!.onIceConnectionState = (state) {
-      debugPrint('[CallSignaling] onIceConnectionState: $state');
-      if (state == RTCIceConnectionState.RTCIceConnectionStateConnected ||
-          state == RTCIceConnectionState.RTCIceConnectionStateCompleted) {
+    pc.onIceConnectionState = (iceState) {
+      if (_disposed || _pc != pc) return;
+      debugPrint('[CallSignaling] onIceConnectionState: $iceState');
+      if (iceState == RTCIceConnectionState.RTCIceConnectionStateConnected ||
+          iceState == RTCIceConnectionState.RTCIceConnectionStateCompleted) {
+        _disconnectGraceTimer?.cancel();
         _markConnected();
-      } else if (state == RTCIceConnectionState.RTCIceConnectionStateFailed) {
-        _endCall(CallEndReason.connectionLost, local: false);
+      } else if (iceState ==
+          RTCIceConnectionState.RTCIceConnectionStateDisconnected) {
+        _scheduleDisconnectGrace(pc);
+      } else if (iceState ==
+          RTCIceConnectionState.RTCIceConnectionStateFailed) {
+        unawaited(_endCall(CallEndReason.connectionLost, local: false));
       }
     };
 
     if (isOffer) {
-      final offer = await _pc!.createOffer({
+      final offer = await pc.createOffer({
         'offerToReceiveAudio': 1,
         'offerToReceiveVideo': 0,
       });
-      await _pc!.setLocalDescription(offer);
+      await pc.setLocalDescription(offer);
+      if (_disposed || generation != _callGen) return;
       await _broadcast('call_offer', {
         'from': myId,
         'sdp': offer.sdp,
@@ -424,8 +555,21 @@ class CallSignalingService extends ChangeNotifier {
     }
   }
 
+  void _scheduleDisconnectGrace(RTCPeerConnection pc) {
+    if (_disconnectGraceTimer?.isActive ?? false) return;
+    try {
+      pc.restartIce();
+    } catch (_) {}
+    _disconnectGraceTimer = Timer(const Duration(seconds: 4), () {
+      if (!_disposed && _pc == pc && _state != CallState.idle) {
+        unawaited(_endCall(CallEndReason.connectionLost, local: false));
+      }
+    });
+  }
+
   void _markConnected() {
     _connectingTimeoutTimer?.cancel();
+    if (_disposed) return;
     if (_state != CallState.active) {
       _setState(CallState.active);
       _startDurationTimer();
@@ -435,9 +579,9 @@ class CallSignalingService extends ChangeNotifier {
   void _startConnectingTimeout() {
     _connectingTimeoutTimer?.cancel();
     _connectingTimeoutTimer = Timer(const Duration(seconds: 30), () {
-      if (_state == CallState.connecting) {
+      if (!_disposed && _state == CallState.connecting) {
         debugPrint('[CallSignaling] Connection timed out after 30s');
-        _endCall(CallEndReason.connectionLost, local: true);
+        unawaited(_endCall(CallEndReason.connectionLost, local: true));
       }
     });
   }
@@ -446,49 +590,95 @@ class CallSignalingService extends ChangeNotifier {
     _durationTimer?.cancel();
     _callDuration = Duration.zero;
     _durationTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (_disposed) return;
       _callDuration += const Duration(seconds: 1);
-      notifyListeners();
+      _notifySafe();
     });
   }
 
   void _setState(CallState s) {
-    if (_state == s) return;
+    if (_disposed || _state == s) return;
     _state = s;
-    notifyListeners();
+    _notifySafe();
+  }
+
+  Future<void> _disposeMediaStream(MediaStream? stream) async {
+    if (stream == null) return;
+    for (final t in stream.getTracks()) {
+      try {
+        await t.stop();
+      } catch (_) {}
+    }
+    try {
+      await stream.dispose();
+    } catch (_) {}
+  }
+
+  Future<void> _disposePeerConnection(RTCPeerConnection? pc) async {
+    if (pc == null) return;
+    try {
+      await pc.close();
+    } catch (_) {}
+    try {
+      await pc.dispose();
+    } catch (_) {}
   }
 
   Future<void> _endCall(CallEndReason reason, {required bool local}) async {
-    if (_state == CallState.idle) return;
-
-    if (local) {
-      await _broadcast('call_end', {'from': myId});
-    }
+    if (_endingCall || _state == CallState.idle) return;
+    _endingCall = true;
+    _callGen++;
 
     _ringingTimer?.cancel();
     _connectingTimeoutTimer?.cancel();
     _durationTimer?.cancel();
+    _disconnectGraceTimer?.cancel();
 
-    _pendingCandidates.clear();
-    _pendingOffer = null;
-    _hasRemoteDescription = false;
+    try {
+      if (local && !_disposed) {
+        await _broadcast('call_end', {'from': myId});
+      }
 
-    _localStream?.getTracks().forEach((t) => t.stop());
-    _localStream?.dispose();
-    _localStream = null;
+      _pendingCandidates.clear();
+      _pendingOffer = null;
+      _hasRemoteDescription = false;
 
-    _remoteRenderer.srcObject = null;
+      final localStream = _localStream;
+      _localStream = null;
+      await _disposeMediaStream(localStream);
 
-    await _pc?.close();
-    _pc = null;
+      final fallbackRemote = _fallbackRemoteStream;
+      _fallbackRemoteStream = null;
+      await _disposeMediaStream(fallbackRemote);
 
-    _isMuted = false;
-    _isSpeakerOn = false;
-    _callDuration = Duration.zero;
-    _isCaller = false;
+      if (!_disposed) {
+        try {
+          _remoteRenderer.srcObject = null;
+        } catch (_) {}
+      }
 
-    _setState(CallState.idle);
-    if (!_onCallEnded.isClosed) {
-      _onCallEnded.add(reason);
+      final pc = _pc;
+      _pc = null;
+      await _disposePeerConnection(pc);
+
+      if (!kIsWeb && _isSpeakerOn) {
+        try {
+          await Helper.setSpeakerphoneOn(false);
+        } catch (_) {}
+      }
+    } finally {
+      _isMuted = false;
+      _isSpeakerOn = false;
+      _callDuration = Duration.zero;
+      _isCaller = false;
+      _endingCall = false;
+
+      if (!_disposed) {
+        _setState(CallState.idle);
+        if (!_onCallEnded.isClosed) {
+          _onCallEnded.add(reason);
+        }
+      }
     }
   }
 
@@ -498,7 +688,6 @@ class CallSignalingService extends ChangeNotifier {
       final val = nested[key];
       if (val != null) return val;
     }
-    // Never allow Supabase Realtime broadcast wrapper ('type': 'broadcast') to corrupt SDP type
     if (key == 'type' && payload['type'] == 'broadcast') {
       return null;
     }
@@ -507,12 +696,37 @@ class CallSignalingService extends ChangeNotifier {
 
   @override
   void dispose() {
-    _endCall(CallEndReason.ended, local: false);
-    _remoteRenderer.dispose();
+    _disposed = true;
+    _endingCall = true;
+    _callGen++;
+    _ringingTimer?.cancel();
+    _connectingTimeoutTimer?.cancel();
+    _durationTimer?.cancel();
+    _disconnectGraceTimer?.cancel();
+    _pendingCandidates.clear();
+    _pendingOffer = null;
+
+    final localStream = _localStream;
+    _localStream = null;
+    final fallbackRemote = _fallbackRemoteStream;
+    _fallbackRemoteStream = null;
+    final pc = _pc;
+    _pc = null;
     final ch = _channel;
+    _channel = null;
+
+    unawaited(_disposeMediaStream(localStream));
+    unawaited(_disposeMediaStream(fallbackRemote));
+    unawaited(_disposePeerConnection(pc));
     if (ch != null) {
-      _db.removeChannel(ch);
+      unawaited(_db.removeChannel(ch));
     }
+
+    try {
+      _remoteRenderer.srcObject = null;
+      _remoteRenderer.dispose();
+    } catch (_) {}
+
     _onIncomingCall.close();
     _onCallEnded.close();
     _onRemoteStream.close();

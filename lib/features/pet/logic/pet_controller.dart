@@ -3,7 +3,6 @@
 import 'dart:async';
 import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../models/pet_event.dart';
@@ -68,12 +67,20 @@ class PetController extends ChangeNotifier {
   PetSync? _sync;
   Timer? _ticker;
   Timer? _groomTimer;
+  Timer? _groomEndTimer;
   Timer? _meowTimer;
+  Timer? _meowEndTimer;
   Timer? _speechBubbleTimer;
   Timer? _actionSafetyTimer;
   bool _disposed = false;
   bool _isActionFinishing = false;
   final math.Random _random = math.Random();
+
+  void _safeNotify() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
 
   void _init() {
     _sync = PetSync(
@@ -98,6 +105,7 @@ class PetController extends ChangeNotifier {
           .select('user1_id, user2_id')
           .eq('id', roomId)
           .maybeSingle();
+      if (_disposed) return;
 
       if (roomRes != null) {
         final u1 = roomRes['user1_id'] as String?;
@@ -105,9 +113,10 @@ class PetController extends ChangeNotifier {
         final ids = [u1, u2].whereType<String>().toList();
         if (ids.isNotEmpty) {
           final usersRes = await client
-              .from('poki_users')
+              .from('users')
               .select('id, nickname')
               .inFilter('id', ids);
+          if (_disposed) return;
 
           for (final u in usersRes) {
             final uid = u['id'] as String;
@@ -121,7 +130,7 @@ class PetController extends ChangeNotifier {
               }
             }
           }
-          notifyListeners();
+          _safeNotify();
         }
       }
     } catch (_) {}
@@ -130,35 +139,42 @@ class PetController extends ChangeNotifier {
   Future<void> _fetchPet() async {
     try {
       _loading = true;
-      notifyListeners();
+      _safeNotify();
 
       final client = Supabase.instance.client;
       // 1) Atomik RPC dene
       try {
-        final res = await client.rpc('pet_get_or_create', params: {'p_room_id': roomId});
+        final res =
+            await client.rpc('pet_get_or_create', params: {'p_room_id': roomId});
+        if (_disposed) return;
         if (res != null && res is Map) {
           _state = PetState.fromMap(res.cast<String, dynamic>());
         }
       } catch (_) {
-        // Fallback: doğrudan select dene
+        // Fallback: doğrudan select / upsert dene
         final data = await client
             .from('room_pets')
             .select()
             .eq('room_id', roomId)
             .maybeSingle();
+        if (_disposed) return;
 
         if (data != null) {
           _state = PetState.fromMap(data);
         } else {
-          // İlk kullanımda satır oluştur
-          final inserted = await client.from('room_pets').insert({
-            'room_id': roomId,
-            'pet_name': 'Mırnav',
-            'hunger': 70,
-            'affection': 70,
-            'energy': 80,
-            'stats_updated_at': DateTime.now().toIso8601String(),
-          }).select().single();
+          final inserted = await client
+              .from('room_pets')
+              .upsert({
+                'room_id': roomId,
+                'pet_name': 'Mırnav',
+                'hunger': 70,
+                'affection': 70,
+                'energy': 80,
+                'stats_updated_at': DateTime.now().toUtc().toIso8601String(),
+              }, onConflict: 'room_id')
+              .select()
+              .single();
+          if (_disposed) return;
           _state = PetState.fromMap(inserted);
         }
       }
@@ -167,16 +183,18 @@ class PetController extends ChangeNotifier {
     } catch (e) {
       _error = 'Kedi durumu yüklenemedi: $e';
     } finally {
-      _loading = false;
-      _updateStats();
-      notifyListeners();
+      if (!_disposed) {
+        _loading = false;
+        _updateStats();
+        _safeNotify();
+      }
     }
   }
 
   Future<List<PetEvent>> fetchHistory() async {
     try {
       _historyLoading = true;
-      notifyListeners();
+      _safeNotify();
 
       final client = Supabase.instance.client;
       final res = await client
@@ -186,17 +204,19 @@ class PetController extends ChangeNotifier {
           .order('created_at', ascending: false)
           .limit(50);
 
-      if (res is List) {
+      if (!_disposed) {
         _history = res
-            .map((e) => PetEvent.fromMap(e as Map<String, dynamic>))
+            .map((e) => PetEvent.fromMap((e as Map).cast<String, dynamic>()))
             .toList();
       }
       return _history;
-    } catch (e) {
+    } catch (_) {
       return _history;
     } finally {
-      _historyLoading = false;
-      notifyListeners();
+      if (!_disposed) {
+        _historyLoading = false;
+        _safeNotify();
+      }
     }
   }
 
@@ -210,22 +230,23 @@ class PetController extends ChangeNotifier {
 
   void _updateStats() {
     final s = _state;
-    if (s == null) return;
+    if (s == null || _disposed) return;
     final current = PetMath.computeStats(s, DateTime.now());
     if (current.hunger != _stats.hunger ||
         current.affection != _stats.affection ||
         current.energy != _stats.energy) {
       _stats = current;
-      notifyListeners();
+      _safeNotify();
     }
   }
 
   void _updateActionProgress() {
     final s = _state;
+    if (_disposed) return;
     if (s == null || s.currentAction == PetActionKind.idle) {
       if (_actionProgress != 0.0) {
         _actionProgress = 0.0;
-        notifyListeners();
+        _safeNotify();
       }
       return;
     }
@@ -241,23 +262,25 @@ class PetController extends ChangeNotifier {
 
     if (remainingMs <= 0) {
       _actionProgress = 0.0;
-      notifyListeners();
+      _safeNotify();
       _finishAction();
     } else {
-      final totalMs = 3000.0;
+      const totalMs = 3000.0;
       final elapsed = totalMs - remainingMs;
       _actionProgress = (elapsed / totalMs).clamp(0.0, 1.0);
-      notifyListeners();
+      _safeNotify();
     }
   }
 
   void _onRemoteState(PetState newState) {
+    if (_disposed) return;
     _state = newState;
     _updateStats();
-    notifyListeners();
+    _safeNotify();
   }
 
   void _onRemoteEffect(String effect) {
+    if (_disposed) return;
     if (effect == 'hearts') {
       PetVibrator.pet();
       _triggerHearts();
@@ -276,7 +299,12 @@ class PetController extends ChangeNotifier {
 
   Future<void> feed() async {
     final s = _state;
-    if (s == null || s.isSleeping || s.currentAction != PetActionKind.idle) return;
+    if (s == null ||
+        _disposed ||
+        s.isSleeping ||
+        s.currentAction != PetActionKind.idle) {
+      return;
+    }
 
     try {
       PetVibrator.feed();
@@ -292,7 +320,7 @@ class PetController extends ChangeNotifier {
         lastActionAt: DateTime.now(),
       );
       _actionProgress = 0.01;
-      notifyListeners();
+      _safeNotify();
 
       _actionSafetyTimer?.cancel();
       _actionSafetyTimer = Timer(const Duration(milliseconds: 3200), () {
@@ -307,12 +335,24 @@ class PetController extends ChangeNotifier {
         'p_room_id': roomId,
         'p_kind': 'eating',
       });
-    } catch (_) {}
+    } catch (_) {
+      if (!_disposed) {
+        _actionSafetyTimer?.cancel();
+        _actionProgress = 0.0;
+        _state = s;
+        _safeNotify();
+      }
+    }
   }
 
   Future<void> pet() async {
     final s = _state;
-    if (s == null || s.isSleeping || s.currentAction != PetActionKind.idle) return;
+    if (s == null ||
+        _disposed ||
+        s.isSleeping ||
+        s.currentAction != PetActionKind.idle) {
+      return;
+    }
 
     try {
       PetVibrator.pet();
@@ -328,7 +368,7 @@ class PetController extends ChangeNotifier {
         lastActionAt: DateTime.now(),
       );
       _actionProgress = 0.01;
-      notifyListeners();
+      _safeNotify();
 
       _actionSafetyTimer?.cancel();
       _actionSafetyTimer = Timer(const Duration(milliseconds: 3200), () {
@@ -343,11 +383,18 @@ class PetController extends ChangeNotifier {
         'p_room_id': roomId,
         'p_kind': 'petting',
       });
-    } catch (_) {}
+    } catch (_) {
+      if (!_disposed) {
+        _actionSafetyTimer?.cancel();
+        _actionProgress = 0.0;
+        _state = s;
+        _safeNotify();
+      }
+    }
   }
 
   Future<void> _finishAction() async {
-    if (_isActionFinishing) return;
+    if (_isActionFinishing || _disposed) return;
     _isActionFinishing = true;
     _actionSafetyTimer?.cancel();
 
@@ -358,8 +405,8 @@ class PetController extends ChangeNotifier {
     }
 
     final action = s.currentAction;
-    int targetHunger = s.hunger;
-    int targetAffection = s.affection;
+    int targetHunger = _stats.hunger;
+    int targetAffection = _stats.affection;
 
     if (action == PetActionKind.eating) {
       targetHunger = (targetHunger + 25).clamp(0, 100);
@@ -370,19 +417,22 @@ class PetController extends ChangeNotifier {
     _state = s.copyWith(
       hunger: targetHunger,
       affection: targetAffection,
+      energy: _stats.energy,
       currentAction: PetActionKind.idle,
-      actionEndsAt: null,
+      clearActionEndsAt: true,
       statsUpdatedAt: DateTime.now(),
     );
     _actionProgress = 0.0;
     _updateStats();
-    notifyListeners();
+    _safeNotify();
 
     try {
       final client = Supabase.instance.client;
       bool rpcSuccess = false;
       try {
-        final res = await client.rpc('pet_finish_action', params: {'p_room_id': roomId});
+        final res = await client
+            .rpc('pet_finish_action', params: {'p_room_id': roomId});
+        if (_disposed) return;
         if (res != null && res is Map) {
           final serverState = PetState.fromMap(res.cast<String, dynamic>());
           if (serverState.currentAction == PetActionKind.idle) {
@@ -392,13 +442,14 @@ class PetController extends ChangeNotifier {
         }
       } catch (_) {}
 
-      if (!rpcSuccess) {
+      if (!rpcSuccess && !_disposed) {
         await client.from('room_pets').update({
           'hunger': targetHunger,
           'affection': targetAffection,
+          'energy': _stats.energy,
           'current_action': 'idle',
           'action_ends_at': null,
-          'stats_updated_at': DateTime.now().toIso8601String(),
+          'stats_updated_at': DateTime.now().toUtc().toIso8601String(),
         }).eq('room_id', roomId);
 
         try {
@@ -412,109 +463,148 @@ class PetController extends ChangeNotifier {
     } catch (_) {
     } finally {
       _isActionFinishing = false;
-      _updateStats();
-      notifyListeners();
+      if (!_disposed) {
+        _updateStats();
+        _safeNotify();
+      }
     }
   }
 
   Future<void> sleep(String? note) async {
     final s = _state;
-    if (s == null || s.isSleeping) return;
+    if (s == null || _disposed || s.isSleeping) return;
 
     try {
-      final sanitized = note != null && note.trim().isNotEmpty
-          ? note.trim().substring(0, math.min(120, note.trim().length))
+      final trimmed = note?.trim();
+      final sanitized = trimmed != null && trimmed.isNotEmpty
+          ? trimmed.substring(0, math.min(120, trimmed.length))
           : null;
+      final now = DateTime.now();
 
       _state = s.copyWith(
+        hunger: _stats.hunger,
+        affection: _stats.affection,
+        energy: _stats.energy,
+        statsUpdatedAt: now,
         isSleeping: true,
         sleepNote: sanitized,
-        sleepStartedAt: DateTime.now(),
+        clearSleepNote: sanitized == null,
+        sleepStartedAt: now,
         currentAction: PetActionKind.idle,
-        actionEndsAt: null,
+        clearActionEndsAt: true,
         lastActionBy: myId,
         lastActionType: 'sleep',
-        lastActionAt: DateTime.now(),
+        lastActionAt: now,
       );
-      notifyListeners();
+      _safeNotify();
 
       final client = Supabase.instance.client;
-
+      bool rpcSuccess = false;
       try {
-        await client.rpc('pet_sleep', params: {
+        final res = await client.rpc('pet_sleep', params: {
           'p_room_id': roomId,
           'p_note': sanitized,
         });
+        if (_disposed) return;
+        if (res is Map) {
+          _state = PetState.fromMap(res.cast<String, dynamic>());
+        }
+        rpcSuccess = true;
       } catch (_) {}
 
-      // Doğrudan veritabanı update'i: 120 karaktere kadar olan notun
-      // eski RPC sürümlerinde bile kesilmeden eksiksiz kaydedilmesini garanti eder!
-      await client.from('room_pets').update({
-        'is_sleeping': true,
-        'sleep_note': sanitized,
-        'sleep_started_at': DateTime.now().toIso8601String(),
-        'current_action': 'idle',
-        'action_ends_at': null,
-        'last_action_by': myId,
-        'last_action_type': 'sleep',
-        'last_action_at': DateTime.now().toIso8601String(),
-      }).eq('room_id', roomId);
+      if (!rpcSuccess && !_disposed) {
+        await client.from('room_pets').update({
+          'hunger': _stats.hunger,
+          'affection': _stats.affection,
+          'energy': _stats.energy,
+          'stats_updated_at': now.toUtc().toIso8601String(),
+          'is_sleeping': true,
+          'sleep_note': sanitized,
+          'sleep_started_at': now.toUtc().toIso8601String(),
+          'current_action': 'idle',
+          'action_ends_at': null,
+          'last_action_by': myId,
+          'last_action_type': 'sleep',
+          'last_action_at': now.toUtc().toIso8601String(),
+        }).eq('room_id', roomId);
 
-      try {
-        await client.from('pet_events').insert({
-          'room_id': roomId,
-          'actor_id': myId,
-          'type': 'sleep',
-          'note': sanitized,
-        });
-      } catch (_) {}
-    } catch (e) {
-      _fetchPet();
+        try {
+          await client.from('pet_events').insert({
+            'room_id': roomId,
+            'actor_id': myId,
+            'type': 'sleep',
+            'note': sanitized,
+          });
+        } catch (_) {}
+      }
+    } catch (_) {
+      if (!_disposed) {
+        _fetchPet();
+      }
     }
   }
 
   Future<void> wake() async {
     final s = _state;
-    if (s == null || !s.isSleeping) return;
+    if (s == null || _disposed || !s.isSleeping) return;
 
     try {
       PetVibrator.wake();
       _showBubble('Miyav~ ☀️');
       _sync?.sendEffect('wake');
+      final now = DateTime.now();
 
       _state = s.copyWith(
+        hunger: _stats.hunger,
+        affection: _stats.affection,
+        energy: _stats.energy,
+        statsUpdatedAt: now,
         isSleeping: false,
-        sleepNote: null,
-        sleepStartedAt: null,
+        clearSleepNote: true,
+        clearSleepStartedAt: true,
         lastActionBy: myId,
         lastActionType: 'wake',
-        lastActionAt: DateTime.now(),
+        lastActionAt: now,
       );
-      notifyListeners();
+      _safeNotify();
 
       final client = Supabase.instance.client;
+      bool rpcSuccess = false;
       try {
-        await client.rpc('pet_wake', params: {'p_room_id': roomId});
+        final res = await client.rpc('pet_wake', params: {'p_room_id': roomId});
+        if (_disposed) return;
+        if (res is Map) {
+          _state = PetState.fromMap(res.cast<String, dynamic>());
+        }
+        rpcSuccess = true;
       } catch (_) {}
 
-      await client.from('room_pets').update({
-        'is_sleeping': false,
-        'sleep_note': null,
-        'sleep_started_at': null,
-        'last_action_by': myId,
-        'last_action_type': 'wake',
-        'last_action_at': DateTime.now().toIso8601String(),
-      }).eq('room_id', roomId);
+      if (!rpcSuccess && !_disposed) {
+        await client.from('room_pets').update({
+          'hunger': _stats.hunger,
+          'affection': _stats.affection,
+          'energy': _stats.energy,
+          'stats_updated_at': now.toUtc().toIso8601String(),
+          'is_sleeping': false,
+          'sleep_note': null,
+          'sleep_started_at': null,
+          'last_action_by': myId,
+          'last_action_type': 'wake',
+          'last_action_at': now.toUtc().toIso8601String(),
+        }).eq('room_id', roomId);
 
-      try {
-        await client.from('pet_events').insert({
-          'room_id': roomId,
-          'actor_id': myId,
-          'type': 'wake',
-        });
-      } catch (_) {}
-    } catch (e) {
-      _fetchPet();
+        try {
+          await client.from('pet_events').insert({
+            'room_id': roomId,
+            'actor_id': myId,
+            'type': 'wake',
+          });
+        } catch (_) {}
+      }
+    } catch (_) {
+      if (!_disposed) {
+        _fetchPet();
+      }
     }
   }
 
@@ -522,42 +612,45 @@ class PetController extends ChangeNotifier {
 
   void _triggerHearts() {
     _heartBurstCount++;
-    notifyListeners();
+    _safeNotify();
   }
 
   void _triggerSparkles() {
     _sparkleCount++;
-    notifyListeners();
+    _safeNotify();
   }
 
-    void showCustomBubble(String text) {
+  void showCustomBubble(String text) {
     _showBubble(text);
     PetVibrator.pet();
   }
 
   void _showBubble(String text) {
     _speechBubble = text;
-    notifyListeners();
+    _safeNotify();
     _speechBubbleTimer?.cancel();
     _speechBubbleTimer = Timer(const Duration(seconds: 3), () {
       if (_disposed) return;
       _speechBubble = null;
-      notifyListeners();
+      _safeNotify();
     });
   }
 
   void _scheduleAutonomousGroom() {
+    if (_disposed) return;
+    _groomTimer?.cancel();
     final delaySeconds = 12 + _random.nextInt(6); // ~15s (±3s)
     _groomTimer = Timer(Duration(seconds: delaySeconds), () {
       if (_disposed) return;
       final s = _state;
       if (s != null && !s.isSleeping && s.currentAction == PetActionKind.idle) {
         _isGrooming = true;
-        notifyListeners();
-        Timer(const Duration(milliseconds: 2500), () {
+        _safeNotify();
+        _groomEndTimer?.cancel();
+        _groomEndTimer = Timer(const Duration(milliseconds: 2500), () {
           if (_disposed) return;
           _isGrooming = false;
-          notifyListeners();
+          _safeNotify();
         });
       }
       _scheduleAutonomousGroom();
@@ -565,6 +658,8 @@ class PetController extends ChangeNotifier {
   }
 
   void _scheduleAutonomousMeow() {
+    if (_disposed) return;
+    _meowTimer?.cancel();
     final delaySeconds = 20 + _random.nextInt(10); // ~25s
     _meowTimer = Timer(Duration(seconds: delaySeconds), () {
       if (_disposed) return;
@@ -572,11 +667,12 @@ class PetController extends ChangeNotifier {
       if (s != null && !s.isSleeping && s.currentAction == PetActionKind.idle) {
         _isMeowing = true;
         _showBubble('Miyav~ 🐾');
-        notifyListeners();
-        Timer(const Duration(milliseconds: 2000), () {
+        _safeNotify();
+        _meowEndTimer?.cancel();
+        _meowEndTimer = Timer(const Duration(milliseconds: 2000), () {
           if (_disposed) return;
           _isMeowing = false;
-          notifyListeners();
+          _safeNotify();
         });
       }
       _scheduleAutonomousMeow();
@@ -591,7 +687,9 @@ class PetController extends ChangeNotifier {
 
     final isMe = s.lastActionBy == myId;
     final actor = isMe
-        ? (myNickname.isNotEmpty && myNickname != 'Sen' ? '$myNickname (Sen)' : 'Sen')
+        ? (myNickname.isNotEmpty && myNickname != 'Sen'
+            ? '$myNickname (Sen)'
+            : 'Sen')
         : (_userNicknames[s.lastActionBy] ?? partnerNickname);
     final type = s.lastActionType;
     String actionName = 'ilgilendi';
@@ -600,7 +698,8 @@ class PetController extends ChangeNotifier {
     if (type == 'sleep') actionName = 'onu uyuttu 💤';
     if (type == 'wake') actionName = 'onu uyandırdı ☀️';
 
-    final diff = DateTime.now().difference(s.lastActionAt!);
+    final rawDiff = DateTime.now().difference(s.lastActionAt!);
+    final diff = rawDiff.isNegative ? Duration.zero : rawDiff;
     String timeAgo = 'az önce';
     if (diff.inMinutes >= 1) timeAgo = '${diff.inMinutes} dk önce';
     if (diff.inHours >= 1) timeAgo = '${diff.inHours} sa önce';
@@ -614,7 +713,9 @@ class PetController extends ChangeNotifier {
     _disposed = true;
     _ticker?.cancel();
     _groomTimer?.cancel();
+    _groomEndTimer?.cancel();
     _meowTimer?.cancel();
+    _meowEndTimer?.cancel();
     _speechBubbleTimer?.cancel();
     _actionSafetyTimer?.cancel();
     _sync?.dispose();

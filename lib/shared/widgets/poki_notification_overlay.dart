@@ -34,36 +34,63 @@ class PokiNotificationOverlay extends StatefulWidget {
   final void Function(PokiNotification notification) onTap;
   final Duration displayDuration;
 
+  static void clearPending() => _PokiNotificationOverlayState.clearActive();
+
   @override
   State<PokiNotificationOverlay> createState() =>
       _PokiNotificationOverlayState();
 }
 
 class _PokiNotificationOverlayState extends State<PokiNotificationOverlay> {
+  static _PokiNotificationOverlayState? _instance;
+
+  static void clearActive() {
+    _instance?._clearAll();
+  }
+
   final Queue<PokiNotification> _queue = Queue();
   StreamSubscription<PokiNotification>? _sub;
   Timer? _timer;
+  Timer? _nextTimer;
   PokiNotification? _current;
 
   @override
   void initState() {
     super.initState();
+    _instance = this;
     _sub = NotificationCenter.instance.incoming.listen(_enqueue);
   }
 
   @override
   void dispose() {
+    if (_instance == this) _instance = null;
     _sub?.cancel();
     _timer?.cancel();
+    _nextTimer?.cancel();
     super.dispose();
+  }
+
+  void _clearAll() {
+    _timer?.cancel();
+    _nextTimer?.cancel();
+    _queue.clear();
+    if (mounted && _current != null) {
+      setState(() => _current = null);
+    } else {
+      _current = null;
+    }
   }
 
   void _enqueue(PokiNotification n) {
     _queue.add(n);
-    if (_current == null) _showNext();
+    if (_current == null) {
+      _nextTimer?.cancel();
+      _showNext();
+    }
   }
 
   void _showNext() {
+    _nextTimer?.cancel();
     if (!mounted) return;
     if (_queue.isEmpty) {
       setState(() => _current = null);
@@ -81,7 +108,8 @@ class _PokiNotificationOverlayState extends State<PokiNotificationOverlay> {
     setState(() => _current = null);
     if (_queue.isNotEmpty) {
       // Kapanış animasyonunun bitmesini bekle, sonra sıradakini göster.
-      Timer(const Duration(milliseconds: 350), _showNext);
+      _nextTimer?.cancel();
+      _nextTimer = Timer(const Duration(milliseconds: 350), _showNext);
     }
   }
 
@@ -89,7 +117,11 @@ class _PokiNotificationOverlayState extends State<PokiNotificationOverlay> {
     final n = _current;
     if (n == null) return;
     _dismiss();
-    NotificationRepository.instance.markAsRead(n.id).catchError((_) {});
+    // Sentetik 'msg_...' bildirimleri room_notifications tablosunda bulunmaz
+    if (!n.id.startsWith('msg_')) {
+      NotificationCenter.instance.markLocalRead(n.id);
+      NotificationRepository.instance.markAsRead(n.id).catchError((_) {});
+    }
     widget.onTap(n);
   }
 
@@ -178,7 +210,7 @@ class _Banner extends StatelessWidget {
                 height: 44,
                 alignment: Alignment.center,
                 decoration: BoxDecoration(
-                  color: PokiColors.primary.withOpacity(0.35),
+                  color: PokiColors.primary.withValues(alpha: 0.35),
                   shape: BoxShape.circle,
                 ),
                 child: Text(notification.type.emoji,

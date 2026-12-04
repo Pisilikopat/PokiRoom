@@ -33,6 +33,8 @@ class PuzzleSync {
   RealtimeChannel? _channel;
   bool _disposed = false;
   bool _everSawPartner = false;
+  bool _completed = false;
+  Timer? _abandonDebounce;
 
   final ValueNotifier<bool> partnerPresent = ValueNotifier(false);
   final StreamController<PuzzlePieceMove> _moveController =
@@ -46,20 +48,36 @@ class PuzzleSync {
   Stream<void> get onRestart => _restartController.stream;
   Stream<void> get onAbandon => _abandonController.stream;
 
+  void setCompleted(bool completed) {
+    _completed = completed;
+    if (completed) {
+      _abandonDebounce?.cancel();
+    }
+  }
+
+  Map<String, dynamic> _unwrap(Map<String, dynamic> payload) {
+    final nested = payload['payload'];
+    return nested is Map ? nested.cast<String, dynamic>() : payload;
+  }
+
   void _initChannel() {
-    final chan = _db.channel('room:$roomId:puzzle');
+    final chan = _db.channel(
+      'room:$roomId:puzzle',
+      opts: RealtimeChannelConfig(key: myId),
+    );
     _channel = chan;
 
     chan.onPresenceSync((_) => _checkPresence());
 
     chan.onBroadcast(event: 'piece_placed', callback: (payload) {
       if (_disposed) return;
-      final by = payload['byUserId'] as String?;
-      if (by == myId) return; // Kendi hamlemizi tekrar işlemeyiz
+      final data = _unwrap(payload);
+      final by = data['byUserId'] as String?;
+      if (by == myId) return;
 
-      final slot = payload['slotIndex'] as int?;
-      final piece = payload['pieceIndex'] as int?;
-      if (slot != null && piece != null) {
+      final slot = (data['slotIndex'] as num?)?.toInt();
+      final piece = (data['pieceIndex'] as num?)?.toInt();
+      if (slot != null && piece != null && !_moveController.isClosed) {
         _moveController.add(PuzzlePieceMove(
           slotIndex: slot,
           pieceIndex: piece,
@@ -70,27 +88,36 @@ class PuzzleSync {
 
     chan.onBroadcast(event: 'puzzle_restart', callback: (payload) {
       if (_disposed) return;
-      final by = payload['byUserId'] as String?;
+      final data = _unwrap(payload);
+      final by = data['byUserId'] as String?;
       if (by == myId) return;
-      _restartController.add(null);
+      if (!_restartController.isClosed) {
+        _restartController.add(null);
+      }
     });
 
     chan.onBroadcast(event: 'puzzle_abandon', callback: (payload) {
-      if (_disposed) return;
-      final by = payload['byUserId'] as String?;
+      if (_disposed || _completed) return;
+      final data = _unwrap(payload);
+      final by = data['byUserId'] as String?;
       if (by == myId) return;
-      _abandonController.add(null);
+      if (!_abandonController.isClosed) {
+        _abandonController.add(null);
+      }
     });
 
     chan.subscribe((status, [error]) {
       if (status == RealtimeSubscribeStatus.subscribed) {
-        chan.track({'user_id': myId, 'online_at': DateTime.now().toIso8601String()});
+        chan.track({
+          'user_id': myId,
+          'online_at': DateTime.now().toUtc().toIso8601String(),
+        });
       }
     });
   }
 
   void _checkPresence() {
-    if (_disposed || _channel == null) return;
+    if (_disposed || _channel == null || _completed) return;
     final presences = _channel!.presenceState();
     var hasPartner = false;
     for (final state in presences) {
@@ -102,51 +129,58 @@ class PuzzleSync {
 
     if (hasPartner) {
       _everSawPartner = true;
+      _abandonDebounce?.cancel();
     } else if (_everSawPartner && !hasPartner) {
-      if (!_disposed && !_abandonController.isClosed) {
-        _abandonController.add(null);
-      }
+      _abandonDebounce?.cancel();
+      _abandonDebounce = Timer(const Duration(milliseconds: 1600), () {
+        if (!_disposed &&
+            !_completed &&
+            !partnerPresent.value &&
+            !_abandonController.isClosed) {
+          _abandonController.add(null);
+        }
+      });
     }
 
     partnerPresent.value = hasPartner;
   }
 
+  void _send(String event, Map<String, dynamic> payload) {
+    if (_disposed || _channel == null) return;
+    _channel!
+        .sendBroadcastMessage(event: event, payload: payload)
+        .then<void>((_) {}, onError: (_) {});
+  }
+
   void sendPiecePlaced({required int slotIndex, required int pieceIndex}) {
-    if (_disposed) return;
-    _channel?.sendBroadcastMessage(
-      event: 'piece_placed',
-      payload: {
-        'slotIndex': slotIndex,
-        'pieceIndex': pieceIndex,
-        'byUserId': myId,
-      },
-    );
+    _send('piece_placed', {
+      'slotIndex': slotIndex,
+      'pieceIndex': pieceIndex,
+      'byUserId': myId,
+    });
   }
 
   void sendRestart() {
-    if (_disposed) return;
-    _channel?.sendBroadcastMessage(
-      event: 'puzzle_restart',
-      payload: {'byUserId': myId},
-    );
+    setCompleted(false);
+    _send('puzzle_restart', {'byUserId': myId});
   }
 
   void sendAbandon() {
-    if (_disposed) return;
-    _channel?.sendBroadcastMessage(
-      event: 'puzzle_abandon',
-      payload: {'byUserId': myId},
-    );
+    _send('puzzle_abandon', {'byUserId': myId});
   }
 
   void dispose() {
     _disposed = true;
+    _abandonDebounce?.cancel();
+    partnerPresent.dispose();
     _moveController.close();
     _restartController.close();
     _abandonController.close();
     _channel?.untrack();
-    if (_channel != null) {
-      _db.removeChannel(_channel!);
+    final ch = _channel;
+    _channel = null;
+    if (ch != null) {
+      _db.removeChannel(ch);
     }
   }
 }

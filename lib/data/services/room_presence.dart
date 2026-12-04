@@ -234,13 +234,14 @@ class RoomPresence extends ChangeNotifier with WidgetsBindingObserver {
   Stream<BiteEvent> get bites => _bites.stream;
 
   void join() {
-    if (_joined && _channel != null) return;
+    if (_disposed || (_joined && _channel != null)) return;
     _joined = true;
 
     final channel = _db.channel(
       'room:$roomId',
       opts: RealtimeChannelConfig(key: myId),
     );
+    _channel = channel;
     channel
         .onPresenceSync((_) => _sync())
         .onBroadcast(event: _pokeEvent, callback: (p) => _emit(_pokes, p))
@@ -248,11 +249,11 @@ class RoomPresence extends ChangeNotifier with WidgetsBindingObserver {
         .onBroadcast(event: _biteEvent, callback: (p) => _emitBite(p))
         .onBroadcast(event: _bandageEvent, callback: (p) => _emitBandage(p))
         .subscribe((status, error) async {
+      if (_disposed || _channel != channel) return;
       if (status == RealtimeSubscribeStatus.subscribed) {
         await _track();
       }
     });
-    _channel = channel;
   }
 
   void _emit(StreamController<PokeEvent> target, Map<String, dynamic> payload) {
@@ -292,7 +293,12 @@ class RoomPresence extends ChangeNotifier with WidgetsBindingObserver {
     final nested = payload['payload'];
     final data = nested is Map ? nested.cast<String, dynamic>() : payload;
     if (data['from'] == myId) return;
-    partnerHasBandage = false;
+    final target = data['target'] as String?;
+    if (target == myId) {
+      myHasBandage = false;
+    } else {
+      partnerHasBandage = false;
+    }
     if (!_disposed) {
       notifyListeners();
     }
@@ -317,6 +323,7 @@ class RoomPresence extends ChangeNotifier with WidgetsBindingObserver {
     String? phrase,
     String? emoji,
   }) async {
+    if (_disposed) return;
     partnerHasBandage = true;
     notifyListeners();
     await _channel?.sendBroadcastMessage(
@@ -333,20 +340,31 @@ class RoomPresence extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> healMyBandage() async {
+    if (_disposed) return;
     myHasBandage = false;
     notifyListeners();
     await _channel?.sendBroadcastMessage(
       event: _bandageEvent,
       payload: {
         'from': myId,
+        'target': partnerId,
         'healed': true,
       },
     );
   }
 
   Future<void> healPartnerBandage() async {
+    if (_disposed) return;
     partnerHasBandage = false;
     notifyListeners();
+    await _channel?.sendBroadcastMessage(
+      event: _bandageEvent,
+      payload: {
+        'from': myId,
+        'target': partnerId,
+        'healed': true,
+      },
+    );
   }
 
   void _sync() {
@@ -429,16 +447,26 @@ class RoomPresence extends ChangeNotifier with WidgetsBindingObserver {
   @override
   void dispose() {
     _disposed = true;
+    _joined = false;
     WidgetsBinding.instance.removeObserver(this);
     if (current == this) current = null;
     _pokes.close();
     _invites.close();
     _bites.close();
     final channel = _channel;
+    _channel = null;
     if (channel != null) {
-      channel.untrack();
-      _db.removeChannel(channel);
+      unawaited(_cleanupChannel(channel));
     }
     super.dispose();
+  }
+
+  Future<void> _cleanupChannel(RealtimeChannel channel) async {
+    try {
+      await channel.untrack();
+    } catch (_) {}
+    try {
+      await _db.removeChannel(channel);
+    } catch (_) {}
   }
 }

@@ -1,7 +1,7 @@
 // lib/features/workshop/sticker_exporter.dart
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 
@@ -15,6 +15,7 @@ class StickerExporter {
   StickerExporter._();
 
   static const double _pixelRatio = 3;
+  static const int _maxPngBytes = 950 * 1024;
 
   static Future<ExportedSticker?> capture(
     GlobalKey boundaryKey,
@@ -27,7 +28,7 @@ class StickerExporter {
         boundaryKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
     if (boundary == null) return null;
 
-    if (boundary.debugNeedsPaint) {
+    if (kDebugMode && boundary.debugNeedsPaint) {
       await WidgetsBinding.instance.endOfFrame;
     }
 
@@ -39,26 +40,47 @@ class StickerExporter {
         bounds.right * full.width,
         bounds.bottom * full.height,
       );
-      final w = src.width.round().clamp(1, full.width).toInt();
-      final h = src.height.round().clamp(1, full.height).toInt();
+      var w = src.width.round().clamp(1, full.width).toInt();
+      var h = src.height.round().clamp(1, full.height).toInt();
 
-      final recorder = ui.PictureRecorder();
-      final canvas = ui.Canvas(recorder);
-      canvas.drawImageRect(
-        full,
-        src,
-        ui.Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()),
-        ui.Paint()..filterQuality = ui.FilterQuality.high,
-      );
-      final picture = recorder.endRecording();
-      final cropped = await picture.toImage(w, h);
-      final data = await cropped.toByteData(format: ui.ImageByteFormat.png);
-      cropped.dispose();
-      picture.dispose();
-      if (data == null) return null;
-      return (bytes: data.buffer.asUint8List(), width: w, height: h);
+      for (final scale in const [1.0, 0.7, 0.45]) {
+        final targetW = (w * scale).round().clamp(1, full.width).toInt();
+        final targetH = (h * scale).round().clamp(1, full.height).toInt();
+        final png = await _cropToPng(full, src, targetW, targetH);
+        if (png == null) return null;
+        if (png.lengthInBytes <= _maxPngBytes || scale == 0.45) {
+          return (bytes: png, width: targetW, height: targetH);
+        }
+      }
+      return null;
     } finally {
       full.dispose();
+    }
+  }
+
+  static Future<Uint8List?> _cropToPng(
+    ui.Image full,
+    ui.Rect src,
+    int targetW,
+    int targetH,
+  ) async {
+    final recorder = ui.PictureRecorder();
+    final canvas = ui.Canvas(recorder);
+    canvas.drawImageRect(
+      full,
+      src,
+      ui.Rect.fromLTWH(0, 0, targetW.toDouble(), targetH.toDouble()),
+      ui.Paint()..filterQuality = ui.FilterQuality.high,
+    );
+    final picture = recorder.endRecording();
+    ui.Image? cropped;
+    try {
+      cropped = await picture.toImage(targetW, targetH);
+      final data = await cropped.toByteData(format: ui.ImageByteFormat.png);
+      return data?.buffer.asUint8List();
+    } finally {
+      cropped?.dispose();
+      picture.dispose();
     }
   }
 }

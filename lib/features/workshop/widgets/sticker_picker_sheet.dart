@@ -51,10 +51,11 @@ class _StickerPickerSheetState extends State<StickerPickerSheet> {
   late final Stream<List<PokiSticker>> _stream =
       StickerRepository.instance.watchStickers(widget.roomId);
 
-  String get _myId => Supabase.instance.client.auth.currentUser!.id;
+  String? get _myIdOrNull => Supabase.instance.client.auth.currentUser?.id;
 
   Future<void> _confirmDelete(PokiSticker s) async {
-    if (s.creatorId != _myId) return;
+    final myId = _myIdOrNull;
+    if (myId == null || s.creatorId != myId) return;
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -78,6 +79,10 @@ class _StickerPickerSheetState extends State<StickerPickerSheet> {
     } on PokiException catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.message)));
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('Çıkartma silinemedi 🐾')));
     }
   }
 
@@ -105,6 +110,14 @@ class _StickerPickerSheetState extends State<StickerPickerSheet> {
               child: StreamBuilder<List<PokiSticker>>(
                 stream: _stream,
                 builder: (context, snapshot) {
+                  if (snapshot.hasError) {
+                    return Center(
+                      child: Text(
+                        'Çıkartmalar yüklenemedi 🐾',
+                        style: textTheme.bodyLarge,
+                      ),
+                    );
+                  }
                   final list = snapshot.data;
                   if (list == null) {
                     return const Center(
@@ -141,6 +154,7 @@ class _StickerPickerSheetState extends State<StickerPickerSheet> {
                     itemBuilder: (context, i) {
                       final s = list[i];
                       return Material(
+                        key: ValueKey(s.id),
                         color: PokiColors.surfaceOf(context),
                         borderRadius: PokiRadius.all,
                         child: InkWell(

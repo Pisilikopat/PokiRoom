@@ -46,12 +46,16 @@ class PuzzleTopBar extends StatelessWidget {
         children: [
           Row(
             children: [
-              Text(
-                '${mode.emoji} ${mode.label}',
-                style:
-                    textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w800),
+              Flexible(
+                child: Text(
+                  '${mode.emoji} ${mode.label}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: textTheme.titleSmall
+                      ?.copyWith(fontWeight: FontWeight.w800),
+                ),
               ),
-              const Spacer(),
+              const SizedBox(width: 8),
               // Sayaç
               Container(
                 padding:
@@ -126,13 +130,17 @@ class PuzzleTopBar extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 6),
-              Text(
-                partnerHere ? 'Partner bağlandı 🐾' : 'Partner bekleniyor...',
-                style: textTheme.bodySmall?.copyWith(
-                  color: partnerHere
-                      ? const Color(0xFF4CAF50)
-                      : PokiColors.textOf(context).withOpacity(0.5),
-                  fontWeight: FontWeight.w600,
+              Flexible(
+                child: Text(
+                  partnerHere ? 'Partner bağlandı 🐾' : 'Partner bekleniyor...',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: textTheme.bodySmall?.copyWith(
+                    color: partnerHere
+                        ? const Color(0xFF4CAF50)
+                        : PokiColors.textOf(context).withValues(alpha: 0.5),
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
             ],

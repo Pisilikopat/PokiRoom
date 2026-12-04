@@ -1,7 +1,7 @@
-import 'package:flutter/foundation.dart';
 // lib/features/home/home_screen.dart
-import 'dart:typed_data';
+import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
@@ -9,11 +9,16 @@ import '../../app_gate.dart';
 import '../../core/services/notification_service.dart';
 import '../../core/theme/poki_theme.dart';
 import '../../data/models/poki_user.dart';
+import '../../data/repositories/notification_repository.dart';
 import '../../data/repositories/room_repository.dart';
+import '../../data/repositories/sticker_repository.dart';
 import '../../data/repositories/user_repository.dart';
+import '../../data/services/game_lobby_service.dart';
+import '../../data/services/notification_center.dart';
 import '../../data/services/room_presence.dart';
 import '../../main.dart';
 import '../../shared/widgets/poki_card.dart';
+import '../../shared/widgets/poki_notification_overlay.dart';
 import '../arcade/games_hub_screen.dart';
 import '../memories/memories_screen.dart';
 import '../notifications/widgets/activity_bell_button.dart';
@@ -33,6 +38,10 @@ class _HomeScreenState extends State<HomeScreen> {
   final _rooms = RoomRepository();
   PokiUser? _me;
   String? _avatarUrl;
+  StreamSubscription<PokiUser>? _meSub;
+  String? _boundRoomId;
+  bool _tokenSynced = false;
+  bool _signingOut = false;
 
   @override
   void initState() {
@@ -42,6 +51,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
+    _meSub?.cancel();
     RoomPresence.current?.removeListener(_onPresenceChanged);
     super.dispose();
   }
@@ -53,22 +63,50 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _load() async {
     try {
       final me = await _users.fetchMe();
-      final url = me.avatarUrl;
-      if (mounted) {
-        setState(() {
-          _me = me;
-          _avatarUrl = url;
-        });
-      }
-      if (!kIsWeb) {
-        NotificationService.instance.syncTokenWithSupabase();
-      }
+      if (!mounted || _signingOut) return;
+      _applyMe(me);
+      await _syncRoomState(me);
 
-      if (me.hasRoom && me.currentRoomId != null) {
-        final room = await _rooms.fetchRoom(me.currentRoomId!);
+      _meSub?.cancel();
+      _meSub = _users.watchMe().listen(
+        (updated) {
+          if (!mounted || _signingOut) return;
+          _applyMe(updated);
+          _syncRoomState(updated);
+        },
+        onError: (_) {},
+      );
+    } catch (_) {
+      // Profil yüklenemezse sessizce devam et
+    }
+  }
+
+  void _applyMe(PokiUser me) {
+    if (!mounted) return;
+    setState(() {
+      _me = me;
+      _avatarUrl = me.avatarUrl;
+    });
+  }
+
+  Future<void> _syncRoomState(PokiUser me) async {
+    if (_signingOut) return;
+    if (!kIsWeb && !_tokenSynced) {
+      _tokenSynced = true;
+      unawaited(NotificationService.instance.syncTokenWithSupabase());
+    }
+
+    if (me.hasRoom && me.currentRoomId != null) {
+      final roomId = me.currentRoomId!;
+      if (_boundRoomId == roomId) return;
+      _boundRoomId = roomId;
+
+      try {
+        final room = await _rooms.fetchRoom(roomId);
+        if (!mounted || _signingOut) return;
         final partnerId = room.partnerOf(me.id);
         final presence = RoomPresence.ensure(
-          roomId: me.currentRoomId!,
+          roomId: roomId,
           myId: me.id,
           partnerId: partnerId,
         );
@@ -76,19 +114,35 @@ class _HomeScreenState extends State<HomeScreen> {
         presence.addListener(_onPresenceChanged);
         presence.join();
         presence.setActivity(PokiActivity.inApp);
+
+        final partner = await _users.fetchUser(partnerId);
+        if (!mounted || _signingOut) return;
+        GameLobbyService.instance.init(roomId);
+        NotificationCenter.instance.bindRoom(
+          roomId,
+          partnerNickname: partner.nickname,
+        );
+      } catch (_) {
+        _boundRoomId = null;
       }
-    } catch (_) {
-      // Profil yüklenemezse sessizce devam et
+    } else if (_boundRoomId != null) {
+      _boundRoomId = null;
+      NotificationCenter.instance.unbindRoom();
+      GameLobbyService.instance.reset();
+      RoomPresence.current?.dispose();
+      RoomPresence.current = null;
     }
   }
 
   Future<void> _onAvatarPicked(Uint8List bytes) async {
+    final me = _me;
+    if (me == null) return;
     try {
       await _users.uploadAvatar(bytes);
       if (mounted) {
         setState(() {
           // Cache-buster ile yeniden yükle
-          _avatarUrl = _users.getAvatarUrl(_me!.id, bust: true);
+          _avatarUrl = _users.getAvatarUrl(me.id, bust: true);
         });
       }
     } catch (_) {
@@ -101,6 +155,16 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _signOut() async {
+    if (_signingOut) return;
+    _signingOut = true;
+    await _meSub?.cancel();
+    _meSub = null;
+    await NotificationService.instance.clearTokenFromSupabase();
+    NotificationCenter.instance.stop();
+    NotificationRepository.instance.reset();
+    StickerRepository.instance.clearCache();
+    GameLobbyService.instance.reset();
+    PokiNotificationOverlay.clearPending();
     RoomPresence.current?.dispose();
     RoomPresence.current = null;
     await Supabase.instance.client.auth.signOut();
@@ -118,7 +182,8 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _openWorkshop() {
-    if (_me == null || !_me!.hasRoom) {
+    final me = _me;
+    if (me == null || !me.hasRoom || me.currentRoomId == null) {
       _showNeedRoomSnackBar();
       return;
     }
@@ -126,7 +191,12 @@ class _HomeScreenState extends State<HomeScreen> {
     Navigator.of(context)
         .push(
       MaterialPageRoute(
-        builder: (_) => DoodleStudioScreen(roomId: _me!.currentRoomId!),
+        builder: (_) => DoodleStudioScreen(
+          roomId: me.currentRoomId!,
+          onInvitePartner: () async {
+            await RoomPresence.current?.sendDoodleInvite(me.nickname);
+          },
+        ),
       ),
     )
         .then((_) {
@@ -135,7 +205,8 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _openMemories() {
-    if (_me == null || !_me!.hasRoom) {
+    final me = _me;
+    if (me == null || !me.hasRoom || me.currentRoomId == null) {
       _showNeedRoomSnackBar();
       return;
     }
@@ -143,7 +214,7 @@ class _HomeScreenState extends State<HomeScreen> {
     Navigator.of(context)
         .push(
       MaterialPageRoute(
-        builder: (_) => MemoriesScreen(roomId: _me!.currentRoomId!),
+        builder: (_) => MemoriesScreen(roomId: me.currentRoomId!),
       ),
     )
         .then((_) {
@@ -152,7 +223,8 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _openArcade() {
-    if (_me == null || !_me!.hasRoom) {
+    final me = _me;
+    if (me == null || !me.hasRoom || me.currentRoomId == null) {
       _showNeedRoomSnackBar();
       return;
     }
@@ -160,7 +232,10 @@ class _HomeScreenState extends State<HomeScreen> {
     Navigator.of(context)
         .push(
       MaterialPageRoute(
-        builder: (_) => GamesHubScreen(roomId: _me!.currentRoomId!),
+        builder: (_) => GamesHubScreen(
+          roomId: me.currentRoomId!,
+          myNickname: me.nickname,
+        ),
       ),
     )
         .then((_) {
@@ -223,11 +298,14 @@ class _HomeScreenState extends State<HomeScreen> {
                         Text(
                           'Merhaba,',
                           style: textTheme.bodySmall?.copyWith(
-                            color: PokiColors.textOf(context).withOpacity(0.6),
+                            color: PokiColors.textOf(context)
+                                .withValues(alpha: 0.6),
                           ),
                         ),
                         Text(
                           _me?.nickname ?? 'Poki Dostu',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: textTheme.titleLarge?.copyWith(
                             fontWeight: FontWeight.w800,
                           ),
@@ -280,7 +358,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 emoji: '💬',
                 title: 'Patile',
                 subtitle: 'Birine tıklat veya cebindeki sohbete dön',
-                color: PokiColors.primary.withOpacity(0.25),
+                color: PokiColors.primary.withValues(alpha: 0.25),
                 liveStatus: chatStatus,
                 onTap: _openChat,
               ),
@@ -291,7 +369,8 @@ class _HomeScreenState extends State<HomeScreen> {
                 emoji: '🎨',
                 title: 'Atölye',
                 subtitle: 'Doodle çiz, çıkartma yap veya canlı çiz',
-                color: PokiColors.incomingBubble.withOpacity(0.5),
+                color: PokiColors.incomingBubbleOf(context)
+                    .withValues(alpha: 0.5),
                 onTap: _openWorkshop,
               ),
 
@@ -301,7 +380,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 emoji: '📸',
                 title: 'Anılar',
                 subtitle: 'Ortak mantar pano ve hatıralar',
-                color: PokiColors.lampOn.withOpacity(0.35),
+                color: PokiColors.lampOn.withValues(alpha: 0.35),
                 onTap: _openMemories,
               ),
 
@@ -311,7 +390,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 emoji: '🎮',
                 title: 'Oyun Odası',
                 subtitle: 'Birlikte mini oyunlar oyna, lobi kur veya katıl',
-                color: PokiColors.primaryButton.withOpacity(0.3),
+                color: PokiColors.primaryButton.withValues(alpha: 0.3),
                 liveStatus: arcadeStatus,
                 onTap: _openArcade,
               ),
@@ -343,6 +422,7 @@ class _FeatureCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final textTheme = Theme.of(context).textTheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     return GestureDetector(
       onTap: onTap,
       child: PokiCard(
@@ -365,7 +445,7 @@ class _FeatureCard extends StatelessWidget {
                   Text(
                     subtitle,
                     style: textTheme.bodySmall?.copyWith(
-                      color: PokiColors.text.withOpacity(0.6),
+                      color: PokiColors.textOf(context).withValues(alpha: 0.68),
                     ),
                   ),
                   if (liveStatus != null) ...[
@@ -388,7 +468,9 @@ class _FeatureCard extends StatelessWidget {
                             overflow: TextOverflow.ellipsis,
                             style: textTheme.labelSmall?.copyWith(
                               fontWeight: FontWeight.bold,
-                              color: const Color(0xFF2E7D32),
+                              color: isDark
+                                  ? const Color(0xFFA5D6A7)
+                                  : const Color(0xFF2E7D32),
                             ),
                           ),
                         ),

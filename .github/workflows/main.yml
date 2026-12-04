@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
   pages: write
   id-token: write
 
@@ -38,13 +38,18 @@ jobs:
           channel: 'stable'
           cache: false
 
+      - name: Get Dependencies
+        run: flutter pub get
+
+      - name: Analyze and Run Tests
+        run: |
+          flutter analyze --no-fatal-infos --no-fatal-warnings
+          flutter test
+
       - name: Generate Platform Scaffolding and Configure Firebase
         run: |
           flutter create --project-name poki_room --platforms=web,android .
           python3 .github/scripts/configure_firebase.py
-
-      - name: Get Dependencies
-        run: flutter pub get
 
       - name: Build Web
         run: flutter build web --release --base-href "/PokiRoom/"

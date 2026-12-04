@@ -33,7 +33,7 @@ class MessageRepository {
         .from('messages')
         .select()
         .eq('room_id', roomId)
-        .lt('created_at', before.toUtc().toIso8601String());
+        .lte('created_at', before.toUtc().toIso8601String());
 
     if (messageType != null && messageType.isNotEmpty && messageType != 'all') {
       query = query.eq('message_type', messageType);
@@ -56,10 +56,11 @@ class MessageRepository {
         .eq('id', messageId)
         .maybeSingle();
     if (res == null) return null;
-    return PokiMessage.fromMap(res as Map<String, dynamic>);
+    return PokiMessage.fromMap(res);
   }
 
   /// Tüm oda geçmişinde kelime ve mesaj türüne göre arama yapar.
+  /// Okunmamış gelen buğulu mesajları sızdırmaz ve reply/voice JSON meta verilerini filtreler.
   Future<List<PokiMessage>> searchMessages(
     String roomId, {
     String? query,
@@ -74,16 +75,45 @@ class MessageRepository {
 
     final cleanQ = query?.trim() ?? '';
     if (cleanQ.isNotEmpty) {
-      req = req.ilike('content', '%$cleanQ%');
+      final escaped = cleanQ
+          .replaceAll(r'\', r'\\')
+          .replaceAll('%', r'\%')
+          .replaceAll('_', r'\_');
+      req = req.ilike('content', '%$escaped%');
     }
 
+    final fetchLimit = cleanQ.isNotEmpty ? limit * 2 : limit;
     final rows = await req
         .order('created_at', ascending: false)
-        .limit(limit);
+        .limit(fetchLimit);
 
-    return (rows as List)
+    final myId = _db.auth.currentUser?.id;
+    final lowerQ = cleanQ.toLowerCase();
+    final parsed = (rows as List)
         .map((m) => PokiMessage.fromMap(m as Map<String, dynamic>))
-        .toList();
+        .where((msg) {
+      // Okunmamış karşı buğulu mesajın gizli içeriğini aramada sızdırma
+      if (msg.type == 'foggy' && !msg.isRead && msg.senderId != myId) {
+        return false;
+      }
+      if (lowerQ.isEmpty) return true;
+      if (msg.isBite) {
+        final bite = msg.biteData;
+        final haystack =
+            '${bite?.title ?? ''} ${bite?.phrase ?? ''} ${bite?.spot ?? ''} ısırık'
+                .toLowerCase();
+        return haystack.contains(lowerQ);
+      }
+      if (msg.isVoice) {
+        return 'sesli mesaj'.contains(lowerQ);
+      }
+      if (msg.type == 'sticker') {
+        return 'çıkartma'.contains(lowerQ);
+      }
+      return msg.cleanContent.toLowerCase().contains(lowerQ);
+    });
+
+    return parsed.take(limit).toList();
   }
 
   Future<void> sendText(String roomId, String text, {PokiReplyInfo? reply}) {

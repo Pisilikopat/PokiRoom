@@ -1,6 +1,7 @@
 // lib/features/room/screens/voice_call_screen.dart
 import 'dart:math';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -29,6 +30,7 @@ class VoiceCallScreen extends StatefulWidget {
 class _VoiceCallScreenState extends State<VoiceCallScreen>
     with SingleTickerProviderStateMixin {
   late final AnimationController _pulse;
+  bool _popped = false;
 
   @override
   void initState() {
@@ -38,6 +40,11 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
       duration: const Duration(milliseconds: 2000),
     )..repeat();
     widget.signaling.addListener(_onSignalingChanged);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && widget.signaling.state == CallState.idle) {
+        _safePop();
+      }
+    });
   }
 
   @override
@@ -47,11 +54,19 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
     super.dispose();
   }
 
+  void _safePop() {
+    if (!mounted || _popped) return;
+    final route = ModalRoute.of(context);
+    if (route != null && !route.isCurrent) return;
+    _popped = true;
+    Navigator.of(context).pop();
+  }
+
   void _onSignalingChanged() {
     if (!mounted) return;
     setState(() {});
     if (widget.signaling.state == CallState.idle) {
-      Navigator.of(context).pop();
+      _safePop();
     }
   }
 
@@ -134,8 +149,8 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
                   children: [
                     IconButton(
                       icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 32),
-                      color: PokiColors.textOf(context).withOpacity(0.6),
-                      onPressed: () => Navigator.of(context).pop(),
+                      color: PokiColors.textOf(context).withValues(alpha: 0.6),
+                      onPressed: _safePop,
                     ),
                     const Spacer(),
                     Text(
@@ -259,17 +274,18 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
                         child: const Icon(Icons.call_end_rounded, color: Colors.white, size: 36),
                       ),
                     ),
-                    _ControlButton(
-                      icon: widget.signaling.isSpeakerOn
-                          ? Icons.volume_up_rounded
-                          : Icons.volume_down_rounded,
-                      label: widget.signaling.isSpeakerOn ? 'Hoparlör' : 'Kulak',
-                      active: widget.signaling.isSpeakerOn,
-                      onTap: () {
-                        HapticFeedback.selectionClick();
-                        widget.signaling.toggleSpeaker();
-                      },
-                    ),
+                    if (!kIsWeb)
+                      _ControlButton(
+                        icon: widget.signaling.isSpeakerOn
+                            ? Icons.volume_up_rounded
+                            : Icons.volume_down_rounded,
+                        label: widget.signaling.isSpeakerOn ? 'Hoparlör' : 'Kulak',
+                        active: widget.signaling.isSpeakerOn,
+                        onTap: () {
+                          HapticFeedback.selectionClick();
+                          widget.signaling.toggleSpeaker();
+                        },
+                      ),
                   ],
                 ),
               ),

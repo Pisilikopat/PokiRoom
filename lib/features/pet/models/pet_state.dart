@@ -78,9 +78,12 @@ class PetState {
     DateTime? statsUpdatedAt,
     bool? isSleeping,
     String? sleepNote,
+    bool clearSleepNote = false,
     DateTime? sleepStartedAt,
+    bool clearSleepStartedAt = false,
     PetActionKind? currentAction,
     DateTime? actionEndsAt,
+    bool clearActionEndsAt = false,
     String? lastActionBy,
     String? lastActionType,
     DateTime? lastActionAt,
@@ -93,10 +96,12 @@ class PetState {
       energy: energy ?? this.energy,
       statsUpdatedAt: statsUpdatedAt ?? this.statsUpdatedAt,
       isSleeping: isSleeping ?? this.isSleeping,
-      sleepNote: sleepNote ?? this.sleepNote,
-      sleepStartedAt: sleepStartedAt ?? this.sleepStartedAt,
+      sleepNote: clearSleepNote ? null : (sleepNote ?? this.sleepNote),
+      sleepStartedAt:
+          clearSleepStartedAt ? null : (sleepStartedAt ?? this.sleepStartedAt),
       currentAction: currentAction ?? this.currentAction,
-      actionEndsAt: actionEndsAt ?? this.actionEndsAt,
+      actionEndsAt:
+          clearActionEndsAt ? null : (actionEndsAt ?? this.actionEndsAt),
       lastActionBy: lastActionBy ?? this.lastActionBy,
       lastActionType: lastActionType ?? this.lastActionType,
       lastActionAt: lastActionAt ?? this.lastActionAt,
@@ -118,7 +123,8 @@ class PetState {
       sleepStartedAt: map['sleep_started_at'] != null
           ? DateTime.parse(map['sleep_started_at'] as String)
           : null,
-      currentAction: PetActionKindExt.fromString(map['current_action'] as String?),
+      currentAction:
+          PetActionKindExt.fromString(map['current_action'] as String?),
       actionEndsAt: map['action_ends_at'] != null
           ? DateTime.parse(map['action_ends_at'] as String)
           : null,
@@ -137,15 +143,15 @@ class PetState {
       'hunger': hunger,
       'affection': affection,
       'energy': energy,
-      'stats_updated_at': statsUpdatedAt.toIso8601String(),
+      'stats_updated_at': statsUpdatedAt.toUtc().toIso8601String(),
       'is_sleeping': isSleeping,
       'sleep_note': sleepNote,
-      'sleep_started_at': sleepStartedAt?.toIso8601String(),
+      'sleep_started_at': sleepStartedAt?.toUtc().toIso8601String(),
       'current_action': currentAction.nameStr,
-      'action_ends_at': actionEndsAt?.toIso8601String(),
+      'action_ends_at': actionEndsAt?.toUtc().toIso8601String(),
       'last_action_by': lastActionBy,
       'last_action_type': lastActionType,
-      'last_action_at': lastActionAt?.toIso8601String(),
+      'last_action_at': lastActionAt?.toUtc().toIso8601String(),
     };
   }
 }

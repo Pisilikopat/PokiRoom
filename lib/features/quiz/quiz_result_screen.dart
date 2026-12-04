@@ -5,6 +5,7 @@ import 'logic/quiz_engine.dart';
 import 'logic/quiz_verdict.dart';
 import 'models/quiz_config.dart';
 import 'models/quiz_mode.dart';
+import 'quiz_lobby_screen.dart';
 import 'theme/quiz_palette.dart';
 import 'widgets/certificate_card.dart';
 
@@ -64,10 +65,20 @@ class QuizResultScreen extends StatelessWidget {
             ),
             const SizedBox(height: 10),
             OutlinedButton.icon(
-              // Oyun ekranı bu ekranla değiştirildiği için tek geri = lobi
-              onPressed: () => Navigator.of(context).pop(),
+              onPressed: () {
+                Navigator.of(context).pushReplacement(
+                  MaterialPageRoute<void>(
+                    builder: (_) => QuizLobbyScreen(roomId: roomId),
+                  ),
+                );
+              },
               icon: const Icon(Icons.replay_rounded),
               label: const Text('Rövanş Oyna 🔁'),
+            ),
+            const SizedBox(height: 8),
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('Sohbete Dön'),
             ),
           ],
         ),

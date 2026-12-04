@@ -44,6 +44,13 @@ class _StickerImageState extends State<StickerImage> {
             snapshot.data!,
             fit: BoxFit.contain,
             gaplessPlayback: true,
+            errorBuilder: (_, __, ___) => Center(
+              child: Text(
+                '🐾\nBozuk',
+                textAlign: TextAlign.center,
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ),
           );
         }
         if (snapshot.hasError) {

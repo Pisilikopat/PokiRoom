@@ -4,8 +4,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
 
-import '../../../core/theme/poki_theme.dart';
-
 /// Tatlı ısırık alındığında ekranda beliren sevimli tam ekran diş izi ve parçacık animasyonu.
 class BiteOverlay extends StatefulWidget {
   const BiteOverlay({
@@ -138,53 +136,60 @@ class _BiteOverlayState extends State<BiteOverlay>
                 if (val >= 0.20)
                   Transform.scale(
                     scale: bubbleScale,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 22,
-                        vertical: 14,
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: MediaQuery.of(context).size.width - 48,
                       ),
-                      decoration: BoxDecoration(
-                        gradient: const LinearGradient(
-                          colors: [Color(0xFFFF94B9), Color(0xFFFF6F91)],
-                          begin: Alignment.topLeft,
-                          end: Alignment.bottomRight,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 22,
+                          vertical: 14,
                         ),
-                        borderRadius: BorderRadius.circular(24),
-                        boxShadow: [
-                          BoxShadow(
-                            color: const Color(0xFFFF6F91).withOpacity(0.45),
-                            blurRadius: 18,
-                            spreadRadius: 2,
-                            offset: const Offset(0, 4),
+                        decoration: BoxDecoration(
+                          gradient: const LinearGradient(
+                            colors: [Color(0xFFFF94B9), Color(0xFFFF6F91)],
+                            begin: Alignment.topLeft,
+                            end: Alignment.bottomRight,
                           ),
-                        ],
-                        border: Border.all(
-                          color: Colors.white.withOpacity(0.9),
-                          width: 2,
+                          borderRadius: BorderRadius.circular(24),
+                          boxShadow: [
+                            BoxShadow(
+                              color: const Color(0xFFFF6F91).withValues(alpha: 0.45),
+                              blurRadius: 18,
+                              spreadRadius: 2,
+                              offset: const Offset(0, 4),
+                            ),
+                          ],
+                          border: Border.all(
+                            color: Colors.white.withValues(alpha: 0.9),
+                            width: 2,
+                          ),
                         ),
-                      ),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                widget.emoji ?? '🦷',
-                                style: const TextStyle(fontSize: 22),
-                              ),
-                              const SizedBox(width: 8),
-                              Text(
-                                widget.title ?? 'HAM! 🐾',
-                                style: GoogleFonts.fredoka(
-                                  fontSize: 20,
-                                  fontWeight: FontWeight.bold,
-                                  color: Colors.white,
-                                  letterSpacing: 0.8,
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  widget.emoji ?? '🦷',
+                                  style: const TextStyle(fontSize: 22),
                                 ),
-                              ),
-                            ],
-                          ),
+                                const SizedBox(width: 8),
+                                Flexible(
+                                  child: Text(
+                                    widget.title ?? 'HAM! 🐾',
+                                    overflow: TextOverflow.ellipsis,
+                                    style: GoogleFonts.fredoka(
+                                      fontSize: 20,
+                                      fontWeight: FontWeight.bold,
+                                      color: Colors.white,
+                                      letterSpacing: 0.8,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
                           const SizedBox(height: 4),
                           Text(
                             widget.phrase ??
@@ -209,6 +214,7 @@ class _BiteOverlayState extends State<BiteOverlay>
                       ),
                     ),
                   ),
+                ),
               ],
             ),
           );
@@ -258,10 +264,6 @@ class _TeethPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final gumPaint = Paint()
-      ..color = const Color(0xFFFFB6C1).withOpacity(0.85)
-      ..style = PaintingStyle.fill;
-
     final toothPaint = Paint()
       ..color = Colors.white
       ..style = PaintingStyle.fill;

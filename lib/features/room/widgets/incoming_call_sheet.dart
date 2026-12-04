@@ -1,6 +1,4 @@
 // lib/features/room/widgets/incoming_call_sheet.dart
-import 'dart:math';
-
 import 'package:flutter/material.dart';
 
 import '../../../core/theme/poki_theme.dart';
@@ -75,19 +73,26 @@ class _IncomingCallSheetState extends State<IncomingCallSheet>
     final bg = isDark ? PokiColors.darkBackground : PokiColors.background;
     final surface = isDark ? PokiColors.darkSurface : PokiColors.surface;
 
-    return Container(
-      height: MediaQuery.of(context).size.height * 0.75,
-      decoration: BoxDecoration(
-        color: bg,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(32)),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withOpacity(0.18),
-            blurRadius: 32,
-            offset: const Offset(0, -8),
-          ),
-        ],
-      ),
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) {
+          widget.onReject();
+        }
+      },
+      child: Container(
+        height: MediaQuery.of(context).size.height * 0.75,
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(32)),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.18),
+              blurRadius: 32,
+              offset: const Offset(0, -8),
+            ),
+          ],
+        ),
       child: Column(
         children: [
           const SizedBox(height: 12),
@@ -171,6 +176,7 @@ class _IncomingCallSheetState extends State<IncomingCallSheet>
           const SizedBox(height: 40),
         ],
       ),
+    ),
     );
   }
 }

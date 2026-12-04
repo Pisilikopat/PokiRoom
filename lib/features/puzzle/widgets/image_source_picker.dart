@@ -95,17 +95,23 @@ class _TabButton extends StatelessWidget {
           borderRadius: PokiRadius.all,
           onTap: onTap,
           child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 12),
+            padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 6),
             child: Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
                 Icon(icon, size: 18),
-                const SizedBox(width: 6),
-                Text(label,
+                const SizedBox(width: 4),
+                Flexible(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: Theme.of(context)
                         .textTheme
                         .labelLarge
-                        ?.copyWith(fontWeight: FontWeight.w800)),
+                        ?.copyWith(fontWeight: FontWeight.w800),
+                  ),
+                ),
               ],
             ),
           ),
@@ -169,12 +175,14 @@ class _CatGrid extends StatelessWidget {
       crossAxisCount: 3,
       mainAxisSpacing: 10,
       crossAxisSpacing: 10,
+      childAspectRatio: 0.85,
       children: [
         for (final cat in CatArt.all)
           GestureDetector(
             onTap: () => onSelect(cat.id),
             child: AnimatedContainer(
               duration: const Duration(milliseconds: 180),
+              padding: const EdgeInsets.all(6),
               decoration: BoxDecoration(
                 color: cat.color,
                 borderRadius: PokiRadius.all,
@@ -189,16 +197,22 @@ class _CatGrid extends StatelessWidget {
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(12),
-                    child: CatArtWidget(cat: cat, size: 52),
+                  Flexible(
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(12),
+                      child: CatArtWidget(cat: cat, size: 52),
+                    ),
                   ),
                   const SizedBox(height: 6),
-                  Text(cat.name,
-                      style: Theme.of(context)
-                          .textTheme
-                          .labelLarge
-                          ?.copyWith(fontWeight: FontWeight.w800)),
+                  Text(
+                    cat.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context)
+                        .textTheme
+                        .labelLarge
+                        ?.copyWith(fontWeight: FontWeight.w800),
+                  ),
                 ],
               ),
             ),

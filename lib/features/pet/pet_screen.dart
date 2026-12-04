@@ -152,10 +152,16 @@ class _PetScreenState extends State<PetScreen> {
                       const Text('💡', style: TextStyle(fontSize: 18)),
                       const SizedBox(width: 8),
                       Expanded(
-                        child: Text(
-                          '${_controller.myNickname} & ${_controller.partnerNickname} Bakım Rehberi',
-                          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
-                          overflow: TextOverflow.ellipsis,
+                        child: ListenableBuilder(
+                          listenable: _controller,
+                          builder: (_, __) => Text(
+                            '${_controller.myNickname} & ${_controller.partnerNickname} Bakım Rehberi',
+                            style: const TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.bold,
+                            ),
+                            overflow: TextOverflow.ellipsis,
+                          ),
                         ),
                       ),
                     ],

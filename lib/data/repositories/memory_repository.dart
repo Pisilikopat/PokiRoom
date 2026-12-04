@@ -13,7 +13,7 @@ class MemoryRepository {
 
   final SupabaseClient _db;
 
-  String get _uid => _db.auth.currentUser!.id;
+  String? get _uidOrNull => _db.auth.currentUser?.id;
 
   /// En yeni anı ilk sırada.
   Stream<List<PokiMemory>> watchMemories(String roomId) => _db
@@ -32,15 +32,18 @@ class MemoryRepository {
   Future<void> addSticker(String roomId, String stickerId) =>
       _insert(roomId, MemoryKind.sticker, stickerId: stickerId);
 
-  /// Sohbetteki bir mesajı anılara iğnele.
+  /// Sohbetteki bir mesajı anılara iğnele (metin/yanıt meta verisi temizlenir).
   Future<void> addFromMessage(PokiMessage m) {
+    final clean = m.cleanContent.trim();
+    final clipped =
+        clean.length > 1000 ? clean.substring(0, 1000) : clean;
     switch (m.type) {
       case 'sticker':
         return addSticker(m.roomId, m.content);
       case 'foggy':
-        return addFoggy(m.roomId, m.content);
+        return addFoggy(m.roomId, clipped);
       case 'text':
-        return addNote(m.roomId, m.content);
+        return addNote(m.roomId, clipped);
       default:
         throw const PokiException('Bu mesaj türü iğnelenemez.');
     }
@@ -60,12 +63,16 @@ class MemoryRepository {
     String? content,
     String? stickerId,
   }) async {
+    final uid = _uidOrNull;
+    if (uid == null) {
+      throw const PokiException('Oturum açık değil, lütfen tekrar giriş yap.');
+    }
     final text = content?.trim();
     if (kind != MemoryKind.sticker && (text == null || text.isEmpty)) return;
     try {
       await _db.from('memories').insert({
         'room_id': roomId,
-        'author_id': _uid,
+        'author_id': uid,
         'kind': kind,
         if (text != null) 'content': text,
         if (stickerId != null) 'sticker_id': stickerId,

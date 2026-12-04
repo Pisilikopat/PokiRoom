@@ -46,7 +46,7 @@ Future<bool> runSaveStickerFlow(
 
     final action = await showModalBottomSheet<_AfterSave>(
       context: context,
-      backgroundColor: PokiColors.background,
+      backgroundColor: PokiColors.backgroundOf(context),
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(PokiRadius.card)),
       ),

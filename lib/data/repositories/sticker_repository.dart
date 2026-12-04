@@ -17,10 +17,28 @@ class StickerRepository {
   static const String _bucket = 'stickers';
 
   final SupabaseClient _db;
+  static const int _maxCacheEntries = 60;
   final Map<String, Future<PokiSticker>> _stickerCache = {};
   final Map<String, Future<Uint8List>> _bytesCache = {};
 
-  String get _uid => _db.auth.currentUser!.id;
+  String? get _uidOrNull => _db.auth.currentUser?.id;
+  String get _uid {
+    final id = _uidOrNull;
+    if (id == null) throw const PokiException('Oturum süresi doldu, lütfen tekrar giriş yap.');
+    return id;
+  }
+
+  /// Çıkış / hesap değişiminde bellek önbelleğini temizler.
+  void clearCache() {
+    _stickerCache.clear();
+    _bytesCache.clear();
+  }
+
+  void _trimCache<V>(Map<String, V> cache) {
+    while (cache.length >= _maxCacheEntries) {
+      cache.remove(cache.keys.first);
+    }
+  }
 
   Stream<List<PokiSticker>> watchStickers(String roomId) => _db
       .from('room_stickers')
@@ -66,6 +84,7 @@ class StickerRepository {
           .select()
           .single();
       final sticker = PokiSticker.fromMap(row);
+      _trimCache(_bytesCache);
       _bytesCache[id] = Future.value(bytes);
       return sticker;
     } on PostgrestException {
@@ -79,6 +98,7 @@ class StickerRepository {
   Future<PokiSticker> getSticker(String stickerId) {
     final cached = _stickerCache[stickerId];
     if (cached != null) return cached;
+    _trimCache(_stickerCache);
     final future = () async {
       try {
         final row =
@@ -97,6 +117,7 @@ class StickerRepository {
   Future<Uint8List> imageBytes(String stickerId) {
     final cached = _bytesCache[stickerId];
     if (cached != null) return cached;
+    _trimCache(_bytesCache);
     final future = () async {
       try {
         final sticker = await getSticker(stickerId);

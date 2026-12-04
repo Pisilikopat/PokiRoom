@@ -72,11 +72,12 @@ class _LoginScreenState extends State<LoginScreen> {
     );
     bool resetLoading = false;
 
-    showDialog(
+    showDialog<void>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (context, setDialogState) {
           return AlertDialog(
+            backgroundColor: PokiColors.surfaceOf(context),
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
             title: const Row(
               children: [
@@ -97,7 +98,7 @@ class _LoginScreenState extends State<LoginScreen> {
                 Text(
                   'Kayıtlı e-posta adresini gir, sana hemen bir şifre sıfırlama bağlantısı gönderelim 🐾',
                   style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                        color: PokiColors.text.withOpacity(0.7),
+                        color: PokiColors.textOf(context).withValues(alpha: 0.7),
                         height: 1.4,
                       ),
                 ),
@@ -142,7 +143,9 @@ class _LoginScreenState extends State<LoginScreen> {
                           await Supabase.instance.client.auth.resetPasswordForEmail(email);
                           if (ctx.mounted) {
                             Navigator.of(ctx).pop();
-                            ScaffoldMessenger.of(context).showSnackBar(
+                          }
+                          if (mounted) {
+                            ScaffoldMessenger.of(this.context).showSnackBar(
                               const SnackBar(
                                 content: Text('Sıfırlama bağlantısı e-postana gönderildi! 📧'),
                                 backgroundColor: Colors.green,
@@ -150,16 +153,20 @@ class _LoginScreenState extends State<LoginScreen> {
                             );
                           }
                         } on AuthException catch (e) {
-                          setDialogState(() => resetLoading = false);
-                          if (context.mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(
+                          if (ctx.mounted) {
+                            setDialogState(() => resetLoading = false);
+                          }
+                          if (mounted) {
+                            ScaffoldMessenger.of(this.context).showSnackBar(
                               SnackBar(content: Text(_friendlyError(e.message))),
                             );
                           }
                         } catch (_) {
-                          setDialogState(() => resetLoading = false);
-                          if (context.mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(
+                          if (ctx.mounted) {
+                            setDialogState(() => resetLoading = false);
+                          }
+                          if (mounted) {
+                            ScaffoldMessenger.of(this.context).showSnackBar(
                               const SnackBar(content: Text('E-posta gönderilemedi, tekrar dener misin? 🐱')),
                             );
                           }
@@ -177,7 +184,11 @@ class _LoginScreenState extends State<LoginScreen> {
           );
         },
       ),
-    );
+    ).whenComplete(() {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => resetEmailController.dispose(),
+      );
+    });
   }
 
   @override

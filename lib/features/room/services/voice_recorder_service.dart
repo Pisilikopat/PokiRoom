@@ -7,6 +7,8 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:record/record.dart';
 
+import 'voice_temp.dart';
+
 class VoiceRecordResult {
   const VoiceRecordResult({
     required this.bytes,
@@ -63,6 +65,20 @@ class VoiceRecorderService {
   StreamSubscription<Uint8List>? _streamSub;
   final List<double> _rawAmplitudes = [];
   DateTime? _startTime;
+  String? _tempNativePath;
+  bool _disposed = false;
+  bool _starting = false;
+  bool _cancelPendingStart = false;
+  static void Function()? _onBeforeRecordStart;
+
+  /// Sesli mesaj kaydı veya arama başlarken aktif oynatıcıyı durdurmak için kanca.
+  static void setPlaybackPauseHook(void Function()? hook) {
+    _onBeforeRecordStart = hook;
+  }
+
+  static void pauseAnyPlayback() {
+    _onBeforeRecordStart?.call();
+  }
 
   Future<bool> hasPermission() async {
     try {
@@ -74,7 +90,15 @@ class VoiceRecorderService {
   }
 
   Future<bool> startRecording() async {
+    if (_disposed || _starting) return false;
+    _starting = true;
+    _cancelPendingStart = false;
+    _onBeforeRecordStart?.call();
     await _cleanup();
+    if (_disposed || _cancelPendingStart) {
+      _starting = false;
+      return false;
+    }
 
     _bytesBuilder.clear();
     _rawAmplitudes.clear();
@@ -87,17 +111,34 @@ class VoiceRecorderService {
     );
 
     try {
+      final permitted = await hasPermission();
+      if (!permitted || _disposed || _cancelPendingStart) {
+        _starting = false;
+        return false;
+      }
+
       if (kIsWeb) {
-        // Web uses MediaRecorder writing to in-memory blob URL
         await _recorder.start(config, path: '');
       } else {
-        final permitted = await hasPermission();
-        if (!permitted) return false;
-        // Native mobile streams bytes directly
-        final stream = await _recorder.startStream(config);
-        _streamSub = stream.listen((chunk) {
-          _bytesBuilder.add(chunk);
-        });
+        // Gerçek MP4/M4A kapsayıcı (MuxerContainer) üretmek için dosya yolunu kullan
+        _tempNativePath = await createTempVoiceFilePath();
+        if (_tempNativePath != null) {
+          await _recorder.start(config, path: _tempNativePath!);
+        } else {
+          final stream = await _recorder.startStream(config);
+          _streamSub = stream.listen((chunk) {
+            _bytesBuilder.add(chunk);
+          });
+        }
+      }
+
+      if (_disposed || _cancelPendingStart) {
+        try {
+          await _recorder.stop();
+        } catch (_) {}
+        await _cleanup();
+        _starting = false;
+        return false;
       }
 
       state.value = const VoiceRecorderState(
@@ -107,19 +148,21 @@ class VoiceRecorderService {
       );
 
       _timer = Timer.periodic(const Duration(milliseconds: 100), (_) async {
-        if (!state.value.isRecording) return;
+        if (_disposed || !state.value.isRecording) return;
 
         final elapsed = DateTime.now().difference(_startTime!).inMilliseconds;
         var ampNormalized = 0.15;
 
         try {
           final amp = await _recorder.getAmplitude();
+          if (_disposed || !state.value.isRecording) return;
           final currentDb = amp.current;
           if (currentDb > -60) {
             ampNormalized = ((currentDb + 60) / 60).clamp(0.05, 1.0);
           }
         } catch (_) {}
 
+        if (_disposed || !state.value.isRecording) return;
         _rawAmplitudes.add(ampNormalized);
 
         state.value = VoiceRecorderState(
@@ -129,16 +172,19 @@ class VoiceRecorderService {
         );
       });
 
+      _starting = false;
       return true;
     } catch (e) {
       debugPrint('[VoiceRecorder] start error: $e');
       await _cleanup();
-      state.value = VoiceRecorderState.idle;
+      if (!_disposed) state.value = VoiceRecorderState.idle;
+      _starting = false;
       return false;
     }
   }
 
   void lockRecording() {
+    if (_disposed) return;
     if (state.value.status == RecorderStatus.recording) {
       state.value = VoiceRecorderState(
         status: RecorderStatus.locked,
@@ -149,10 +195,19 @@ class VoiceRecorderService {
   }
 
   Future<VoiceRecordResult?> stopRecording() async {
-    if (!state.value.isRecording) return null;
+    if (_starting) {
+      _cancelPendingStart = true;
+    }
+    if (_disposed || !state.value.isRecording) return null;
 
     final duration =
         DateTime.now().difference(_startTime ?? DateTime.now()).inMilliseconds;
+    final amplitudesCopy = List<double>.from(_rawAmplitudes);
+    final savedTempPath = _tempNativePath;
+    _tempNativePath = null;
+
+    _timer?.cancel();
+    _timer = null;
 
     String? recordPath;
     try {
@@ -163,35 +218,42 @@ class VoiceRecorderService {
 
     await _streamSub?.cancel();
     _streamSub = null;
-    _timer?.cancel();
-    _timer = null;
 
-    state.value = VoiceRecorderState.idle;
+    if (!_disposed) {
+      state.value = VoiceRecorderState.idle;
+    }
 
     if (duration < 600) {
-      // Çok kısa (< 0.6 sn) kayıtlar iptal edilir
+      await deleteTempVoiceFile(savedTempPath ?? recordPath);
+      _bytesBuilder.clear();
+      _rawAmplitudes.clear();
       return null;
     }
 
-    Uint8List bytes;
+    Uint8List? bytes;
     if (kIsWeb) {
-      if (recordPath == null || recordPath.isEmpty) return null;
-      try {
-        final res = await http.get(Uri.parse(recordPath));
-        bytes = res.bodyBytes;
-      } catch (e) {
-        debugPrint('[VoiceRecorder] web fetch blob error: $e');
-        return null;
+      if (recordPath != null && recordPath.isNotEmpty) {
+        try {
+          final res = await http.get(Uri.parse(recordPath));
+          bytes = res.bodyBytes;
+        } catch (e) {
+          debugPrint('[VoiceRecorder] web fetch blob error: $e');
+        }
       }
+    } else if (savedTempPath != null || (recordPath != null && recordPath.isNotEmpty)) {
+      bytes = await readAndDeleteTempVoiceFile(savedTempPath ?? recordPath);
     } else {
       bytes = _bytesBuilder.toBytes();
     }
 
-    if (bytes.isEmpty) {
+    _bytesBuilder.clear();
+    _rawAmplitudes.clear();
+
+    if (bytes == null || bytes.isEmpty) {
       return null;
     }
 
-    final waveform = _generateWaveform(_rawAmplitudes, targetBars: 24);
+    final waveform = _generateWaveform(amplitudesCopy, targetBars: 24);
 
     return VoiceRecordResult(
       bytes: bytes,
@@ -201,11 +263,16 @@ class VoiceRecorderService {
   }
 
   Future<void> cancelRecording() async {
+    if (_starting) {
+      _cancelPendingStart = true;
+    }
     try {
       await _recorder.stop();
     } catch (_) {}
     await _cleanup();
-    state.value = VoiceRecorderState.idle;
+    if (!_disposed) {
+      state.value = VoiceRecorderState.idle;
+    }
   }
 
   Future<void> _cleanup() async {
@@ -213,6 +280,8 @@ class VoiceRecorderService {
     _timer = null;
     await _streamSub?.cancel();
     _streamSub = null;
+    await deleteTempVoiceFile(_tempNativePath);
+    _tempNativePath = null;
     _bytesBuilder.clear();
     _rawAmplitudes.clear();
   }
@@ -255,6 +324,11 @@ class VoiceRecorderService {
   }
 
   void dispose() {
+    _disposed = true;
+    _cancelPendingStart = true;
+    if (state.value.isRecording) {
+      _recorder.stop().catchError((_) => null);
+    }
     _cleanup();
     _recorder.dispose();
     state.dispose();

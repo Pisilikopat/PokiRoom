@@ -70,7 +70,7 @@ class PokiPokeMenu extends StatelessWidget {
               physics: const NeverScrollableScrollPhysics(),
               mainAxisSpacing: 10,
               crossAxisSpacing: 10,
-              childAspectRatio: 2.2,
+              childAspectRatio: 2.0,
               children: [
                 for (final item in items)
                   _ActionTile(

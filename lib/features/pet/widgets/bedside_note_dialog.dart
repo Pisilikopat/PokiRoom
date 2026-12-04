@@ -27,7 +27,12 @@ class _BedsideNoteDialogState extends State<BedsideNoteDialog> {
         children: [
           Text('🌙', style: TextStyle(fontSize: 24)),
           SizedBox(width: 8),
-          Text(PetStrings.sleepDialogTitle, style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+          Expanded(
+            child: Text(
+              PetStrings.sleepDialogTitle,
+              style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+            ),
+          ),
         ],
       ),
       content: Column(

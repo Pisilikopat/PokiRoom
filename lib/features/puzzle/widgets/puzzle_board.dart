@@ -1,4 +1,6 @@
 // lib/features/puzzle/widgets/puzzle_board.dart
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import '../../../core/theme/poki_theme.dart';
@@ -58,13 +60,19 @@ class PuzzleBoard extends StatelessWidget {
 
     return LayoutBuilder(
       builder: (context, constraints) {
-        final availableSize = constraints.maxWidth;
+        final maxW = constraints.maxWidth.isFinite
+            ? constraints.maxWidth
+            : MediaQuery.of(context).size.width - 32;
+        final maxH = constraints.maxHeight.isFinite
+            ? constraints.maxHeight
+            : maxW;
+        final availableSize = math.max(120.0, math.min(maxW, maxH));
         const boardPadding = 8.0;
         final innerSize = availableSize - (boardPadding * 2);
         final slotSize = innerSize / grid;
 
-        return AspectRatio(
-          aspectRatio: 1,
+        return SizedBox.square(
+          dimension: availableSize,
           child: AnimatedContainer(
             duration: const Duration(milliseconds: 500),
             padding: const EdgeInsets.all(boardPadding),

@@ -1,11 +1,11 @@
 // lib/features/pet/logic/pet_sync.dart
 
-import 'dart:async';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../models/pet_state.dart';
 
 typedef OnPetRemoteUpdate = void Function(PetState state);
-typedef OnPetEffectReceived = void Function(String effectType, String fromUserId);
+typedef OnPetEffectReceived = void Function(
+    String effectType, String fromUserId);
 
 class PetSync {
   PetSync({
@@ -13,7 +13,8 @@ class PetSync {
     required this.myId,
     required this.onRemoteUpdate,
     required this.onEffectReceived,
-  }) {
+    SupabaseClient? client,
+  }) : _db = client ?? Supabase.instance.client {
     _init();
   }
 
@@ -21,13 +22,13 @@ class PetSync {
   final String myId;
   final OnPetRemoteUpdate onRemoteUpdate;
   final OnPetEffectReceived onEffectReceived;
+  final SupabaseClient _db;
 
   RealtimeChannel? _channel;
   bool _disposed = false;
 
   void _init() {
-    final client = Supabase.instance.client;
-    _channel = client.channel('pet_room_$roomId');
+    _channel = _db.channel('pet_room_$roomId');
 
     // 1) Postgres changes: room_pets satırı güncellendiğinde
     _channel?.onPostgresChanges(
@@ -56,8 +57,9 @@ class PetSync {
       event: 'pet_effect',
       callback: (payload) {
         if (_disposed) return;
-        final from = payload['from'] as String?;
-        final effect = payload['effect'] as String?;
+        final data = unwrapBroadcastPayload(payload);
+        final from = data['from'] as String?;
+        final effect = data['effect'] as String?;
         if (from != null && from != myId && effect != null) {
           onEffectReceived(effect, from);
         }
@@ -67,20 +69,36 @@ class PetSync {
     _channel?.subscribe();
   }
 
+  static Map<String, dynamic> unwrapBroadcastPayload(
+    Map<String, dynamic> payload,
+  ) {
+    final nested = payload['payload'];
+    if (nested is Map) {
+      return nested.cast<String, dynamic>();
+    }
+    return payload;
+  }
+
   /// Karşı tarafa anlık efekt fırlat
   void sendEffect(String effectType) {
     if (_disposed || _channel == null) return;
-    _channel?.sendBroadcastMessage(
-      event: 'pet_effect',
-      payload: {
-        'effect': effectType,
-        'from': myId,
-      },
-    ).catchError((_) {});
+    _channel!
+        .sendBroadcastMessage(
+          event: 'pet_effect',
+          payload: {
+            'effect': effectType,
+            'from': myId,
+          },
+        )
+        .then<void>((_) {}, onError: (_) {});
   }
 
   void dispose() {
     _disposed = true;
-    _channel?.unsubscribe();
+    final ch = _channel;
+    _channel = null;
+    if (ch != null) {
+      _db.removeChannel(ch);
+    }
   }
 }

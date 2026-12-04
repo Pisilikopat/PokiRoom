@@ -30,7 +30,8 @@ class _MemoriesScreenState extends State<MemoriesScreen> {
   late final Stream<List<PokiMemory>> _stream =
       _repo.watchMemories(widget.roomId);
 
-  String get _myId => Supabase.instance.client.auth.currentUser!.id;
+  String? get _myIdOrNull => Supabase.instance.client.auth.currentUser?.id;
+  String get _myId => _myIdOrNull ?? '';
 
   @override
   void initState() {
@@ -137,7 +138,7 @@ class _MemoriesScreenState extends State<MemoriesScreen> {
       floatingActionButton: FloatingActionButton.extended(
         onPressed: _add,
         backgroundColor: PokiColors.primaryButton,
-        foregroundColor: PokiColors.background,
+        foregroundColor: Colors.white,
         icon: const Icon(Icons.push_pin_rounded),
         label: const Text('Anı ekle'),
       ),
@@ -153,6 +154,18 @@ class _MemoriesScreenState extends State<MemoriesScreen> {
           StreamBuilder<List<PokiMemory>>(
             stream: _stream,
             builder: (context, snapshot) {
+              if (snapshot.hasError) {
+                return Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(32),
+                    child: Text(
+                      'Anılar yüklenemedi 🐾\nİnternet bağlantını kontrol edip tekrar dene.',
+                      textAlign: TextAlign.center,
+                      style: Theme.of(context).textTheme.bodyLarge,
+                    ),
+                  ),
+                );
+              }
               final list = snapshot.data;
               if (list == null) {
                 return const Center(

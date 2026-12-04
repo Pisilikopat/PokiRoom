@@ -18,10 +18,10 @@ class PokeToast extends StatelessWidget {
         width: double.infinity,
         padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
         decoration: BoxDecoration(
-          color: PokiColors.background,
+          color: PokiColors.backgroundOf(context),
           borderRadius: PokiRadius.all,
           border: Border.all(color: PokiColors.primary, width: 2),
-          boxShadow: PokiShadows.soft,
+          boxShadow: PokiShadows.softOf(context),
         ),
         child: Text(
           text,

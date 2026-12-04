@@ -1,6 +1,5 @@
 // lib/features/pet/logic/pet_math.dart
 
-import 'dart:math' as math;
 import '../models/pet_state.dart';
 
 class PetStats {

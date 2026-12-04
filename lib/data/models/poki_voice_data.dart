@@ -9,12 +9,14 @@ class PokiVoiceData {
     required this.durationMs,
     this.waveform = const [],
     this.bytesBase64,
+    this.storagePath,
   });
 
   final String url;
   final int durationMs;
   final List<int> waveform;
   final String? bytesBase64;
+  final String? storagePath;
 
   Duration get duration => Duration(milliseconds: durationMs);
 
@@ -39,6 +41,7 @@ class PokiVoiceData {
         'durationMs': durationMs,
         'waveform': waveform,
         if (bytesBase64 != null) 'bytesBase64': bytesBase64,
+        if (storagePath != null) 'storagePath': storagePath,
       };
 
   String toJson() => jsonEncode(toMap());
@@ -52,6 +55,7 @@ class PokiVoiceData {
       durationMs: (map['durationMs'] as num?)?.toInt() ?? 0,
       waveform: waveform,
       bytesBase64: map['bytesBase64'] as String?,
+      storagePath: map['storagePath'] as String?,
     );
   }
 
