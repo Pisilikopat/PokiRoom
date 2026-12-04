@@ -27,13 +27,14 @@ function formatPushMessagePreview(raw: unknown): string {
   const str = typeof raw === 'string' ? raw.trim() : ''
   if (!str) return 'Yeni bir mesaj gönderdi.'
 
-  // Isırık mesajı algıla
-  if (str.startsWith('«poki_bite:') && str.endsWith('»')) {
+  // Yanıt meta JSON'unu temizle
+  const cleaned = str.replace(/\n?«poki_reply:.*?»$/s, '').trim()
+
+  // Isırık mesajı algıla (sonrasında insan dostu metin olabilir)
+  if (cleaned.startsWith('«poki_bite:') || cleaned.startsWith('<<poki_bite:')) {
     return '🦷 Sana tatlı bir ısırık attı!'
   }
 
-  // Yanıt meta JSON'unu temizle
-  const cleaned = str.replace(/\n?«poki_reply:.*?»$/s, '').trim()
   return cleaned || 'Yeni bir mesaj gönderdi.'
 }
 
