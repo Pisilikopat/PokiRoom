@@ -83,6 +83,7 @@ $do$;
 DO $do$
 BEGIN
   IF to_regclass('public.room_canvases') IS NOT NULL THEN
+    EXECUTE 'DROP POLICY IF EXISTS "Oda üyeleri tuval meta verisini güncelleyebilir" ON public.room_canvases';
     EXECUTE 'DROP POLICY IF EXISTS "canvases_insert" ON public.room_canvases';
     EXECUTE $sql$
       CREATE POLICY "canvases_insert" ON public.room_canvases
@@ -107,9 +108,10 @@ BEGIN
         )
     $sql$;
 
+    EXECUTE 'DROP FUNCTION IF EXISTS public.canvas_clear(uuid)';
     EXECUTE $sql$
       CREATE OR REPLACE FUNCTION public.canvas_clear(p_room_id uuid)
-      RETURNS timestamptz
+      RETURNS void
       LANGUAGE plpgsql
       SECURITY DEFINER
       SET search_path = public
@@ -125,14 +127,13 @@ BEGIN
           RAISE EXCEPTION 'Bu aktif odanın üyesi değilsiniz';
         END IF;
 
+        DELETE FROM public.room_canvas_strokes WHERE room_id = p_room_id;
+
         INSERT INTO public.room_canvases (room_id, cleared_at, updated_at)
         VALUES (p_room_id, v_now, v_now)
         ON CONFLICT (room_id) DO UPDATE
           SET cleared_at = v_now,
               updated_at = v_now;
-
-        DELETE FROM public.room_canvas_strokes WHERE room_id = p_room_id;
-        RETURN v_now;
       END;
       $fn$;
     $sql$;
@@ -204,12 +205,38 @@ BEGIN
   END IF;
 
   IF to_regclass('public.room_canvas_strokes') IS NOT NULL THEN
+    EXECUTE 'DROP POLICY IF EXISTS "Oda üyeleri tuvale çizgi ekleyebilir" ON public.room_canvas_strokes';
+    EXECUTE 'DROP POLICY IF EXISTS "Oda üyeleri tuval çizgilerini güncelleyebilir" ON public.room_canvas_strokes';
+    EXECUTE 'DROP POLICY IF EXISTS "Oda üyeleri tuval çizgilerini silebilir" ON public.room_canvas_strokes';
     EXECUTE 'DROP POLICY IF EXISTS "strokes_upsert" ON public.room_canvas_strokes';
+    EXECUTE 'DROP POLICY IF EXISTS "strokes_insert_active" ON public.room_canvas_strokes';
+    EXECUTE 'DROP POLICY IF EXISTS "strokes_update_active" ON public.room_canvas_strokes';
+    EXECUTE 'DROP POLICY IF EXISTS "strokes_delete_active" ON public.room_canvas_strokes';
     EXECUTE $sql$
-      CREATE POLICY "strokes_upsert" ON public.room_canvas_strokes
+      CREATE POLICY "strokes_insert_active" ON public.room_canvas_strokes
         FOR INSERT WITH CHECK (
           auth.uid() = author_id
           AND EXISTS (
+            SELECT 1 FROM public.rooms r
+            WHERE r.id = room_id AND r.is_active
+              AND (r.user1_id = auth.uid() OR r.user2_id = auth.uid())
+          )
+        )
+    $sql$;
+    EXECUTE $sql$
+      CREATE POLICY "strokes_update_active" ON public.room_canvas_strokes
+        FOR UPDATE USING (
+          EXISTS (
+            SELECT 1 FROM public.rooms r
+            WHERE r.id = room_id AND r.is_active
+              AND (r.user1_id = auth.uid() OR r.user2_id = auth.uid())
+          )
+        )
+    $sql$;
+    EXECUTE $sql$
+      CREATE POLICY "strokes_delete_active" ON public.room_canvas_strokes
+        FOR DELETE USING (
+          EXISTS (
             SELECT 1 FROM public.rooms r
             WHERE r.id = room_id AND r.is_active
               AND (r.user1_id = auth.uid() OR r.user2_id = auth.uid())
